@@ -31,6 +31,41 @@ test "forget removes only the named connection" {
     assert h.connections[0].id == "b"
 }
 
+test "revise updates a connection and can change its id" {
+    let h = History {}
+    History.remember(mut h, sample("a", 10))
+    History.remember(mut h, sample("b", 20))
+    let edited = Connection {
+        id: "a"
+        protocol: "sftp"
+        nickname: "studio"
+        host: "files.test"
+        username: "andy"
+        last_used_ns: 10
+    }
+    History.revise(mut h, "a", move edited)
+    assert h.connections.len() == 2
+    let .Some(found) = History.find(h, "a") else {
+        assert false
+        return
+    }
+    assert found.nickname == "studio"
+    assert found.host == "files.test"
+    assert found.last_used_ns == 10
+    let moved = Connection {
+        id: "c"
+        protocol: "sftp"
+        nickname: "studio"
+        host: "other.test"
+        username: "andy"
+        last_used_ns: 10
+    }
+    History.revise(mut h, "a", move moved)
+    assert History.find(h, "a") is .None
+    assert History.find(h, "c") is .Some(_)
+    assert h.connections.len() == 2
+}
+
 test "filter matches nickname, host, and protocol" {
     let h = History {}
     History.remember(mut h, sample("alpha", 10))

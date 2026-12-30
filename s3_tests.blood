@@ -104,7 +104,7 @@ test "parse_list reads folders and objects under a prefix" {
     let entries = parse_list(xml_text, "media", "photos/")?
     assert entries.len() == 2
     assert entries[0].name == "2026" && entries[0].dir
-    assert entries[0].path == "/media/photos/2026/"
+    assert entries[0].path == "/media/photos/2026"
     assert entries[1].name == "cover.jpg" && !entries[1].dir
     assert entries[1].size == 2048
 }

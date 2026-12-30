@@ -10,6 +10,9 @@ test "remote paths join and walk up" {
     assert leaf_name("readme.txt") == "readme.txt"
     assert leaf_name("2026") == "2026"
     assert leaf_name("2026/") == "2026"
+    assert display_remote_path("/media/photos/2026/") == "/media/photos/2026"
+    assert display_remote_path("/") == "/"
+    assert display_remote_path("/media/photos") == "/media/photos"
 }
 
 test "file icon specs follow folder and extension" {

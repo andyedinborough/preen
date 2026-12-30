@@ -81,6 +81,15 @@ pub fn safe_local_name(name: str) -> str {
     if out.len() == 0 { "file" } else { out }
 }
 
+/// Drop a trailing slash, but keep the root path `/`.
+pub fn display_remote_path(path: str) -> str {
+    if path.len() > 1 && path.ends_with("/") {
+        let cut: view str = path[0..path.len() - 1]
+        return cut.to_owned()
+    }
+    path.clone()
+}
+
 pub fn join_remote(base: str, name: str) -> str {
     if name == "/" { return "/" }
     if base.len() == 0 || base == "/" {

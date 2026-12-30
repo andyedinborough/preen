@@ -11,7 +11,7 @@ It keeps one list of connection history, browses remote folders with native file
 - SFTP private keys, including passphrase-protected keys
 - Saved AWS profiles from `~/.aws`
 - Expired AWS login sessions ask to confirm, then run `aws login` for the selected profile
-- One connection history list
+- One connection history list, with edit and remove for each saved connection
 - Transfer queue with stop, resume, and clear completed
 - Native file and folder icons
 - Right-click menu to open, edit, download, rename, delete, and inspect files
@@ -31,8 +31,11 @@ On Windows, install the OpenSSH Client optional feature so `sftp` is available.
 export PATH="$HOME/.blood/bin:$PATH"
 blood test
 blood build --release -o preen
-./preen
+sh scripts/package-macos.sh
+open dist/Preen.app
 ```
+
+The Mac app bundle uses the Preen icon. On Windows, `blood build` embeds that icon in `preen.exe`.
 
 On Windows:
 

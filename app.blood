@@ -34,8 +34,13 @@ pub enum Msg {
     UseManualKeys
     RefreshProfiles
     Connect
+    SaveConnection
     Reconnect(str)
+    EditConnection(str)
     Forget(str)
+    ConfirmForget
+    CancelForget
+    HistoryContext(str)
     Open(str)
     Select(str)
     Up
@@ -75,6 +80,10 @@ pub struct App {
     pub status: str = "Ready"
     pub error: str = ""
     pub connect_open: bool = false
+    pub editing_id: str = ""
+    pub forget_open: bool = false
+    pub forget_id: str = ""
+    pub menu_connection: str = ""
     pub protocol: u64 = 0
     pub protocol_open: bool = false
     pub more_tab: u64 = 0
@@ -187,6 +196,7 @@ priv fn open_session(mut app: App, move session: Session) needs { std.sys.Env, s
             app.session = .Some(session)
             app.screen = .Browse
             app.connect_open = false
+            app.editing_id = ""
             app.protocol_open = false
             app.profile_open = false
             app.selected = ""
@@ -971,6 +981,7 @@ priv fn queue_uploads(mut app: App, paths: Vec<str>) needs { std.sys.Env, std.sy
 
 priv fn show_connect(mut app: App) needs { std.sys.Env, std.sys.Fs } {
     app.connect_open = true
+    app.editing_id = ""
     app.protocol_open = false
     app.profile_open = false
     app.profiles = load_saved_profiles() ?? app.profiles
@@ -980,6 +991,188 @@ priv fn show_connect(mut app: App) needs { std.sys.Env, std.sys.Fs } {
     if app.aws_profile.len() > 0 && app.aws_region.trim().len() == 0 {
         app.aws_region = profile_aws_region(app.profiles, app.aws_profile)
     }
+}
+
+priv fn fill_connection_form(mut app: App, c: Connection) {
+    app.protocol = if c.protocol == "s3" { 1 } else { 0 }
+    app.nickname = c.nickname.clone()
+    app.host = c.host.clone()
+    app.port = "${c.port}"
+    app.username = c.username.clone()
+    app.identity = c.identity.clone()
+    app.path = c.path.clone()
+    app.password = ""
+    app.secret_key = ""
+    app.aws_profile = c.aws_profile.clone()
+    app.aws_region = if c.aws_region.len() == 0 { "us-east-1" } else { c.aws_region.clone() }
+    app.endpoint = c.endpoint.clone()
+    app.access_key = if c.protocol == "s3" && c.aws_profile.len() == 0 { c.username.clone() } else { "" }
+    app.more_tab = 0
+    app.protocol_open = false
+    app.profile_open = false
+}
+
+priv fn show_edit(mut app: App, id: str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(found) = History.find(app.history, id) else {
+        App.fail(mut app, "connection is gone")
+        return
+    }
+    fill_connection_form(mut app, found)
+    app.editing_id = id.clone()
+    app.connect_open = true
+    app.error = ""
+    app.profiles = load_saved_profiles() ?? app.profiles
+}
+
+priv fn ask_forget(mut app: App, id: str) {
+    let .Some(_) = History.find(app.history, id) else {
+        App.fail(mut app, "connection is gone")
+        return
+    }
+    app.forget_id = id.clone()
+    app.forget_open = true
+    app.menu.close()
+}
+
+priv fn connection_from_form(app: App, id: str, last_used_ns: i64) -> Connection needs { std.sys.Env } fails { Fail } {
+    if app.protocol == 1 {
+        let aws_region = if app.aws_region.trim().len() == 0 { "us-east-1" } else { app.aws_region.trim() }
+        if app.aws_profile.trim().len() > 0 {
+            return Connection {
+                id: id.clone()
+                protocol: "s3"
+                nickname: app.nickname.trim()
+                aws_region
+                aws_profile: app.aws_profile.trim()
+                endpoint: app.endpoint.trim()
+                path: app.path.trim()
+                last_used_ns
+            }
+        }
+        if app.access_key.trim().len() == 0 {
+            fail Fail.of("choose a saved AWS profile or enter access keys")
+        }
+        return Connection {
+            id: id.clone()
+            protocol: "s3"
+            nickname: app.nickname.trim()
+            username: app.access_key.trim()
+            aws_region
+            endpoint: app.endpoint.trim()
+            path: app.path.trim()
+            last_used_ns
+        }
+    }
+    if app.host.trim().len() == 0 { fail Fail.of("server is required") }
+    let port = std.num.parse_u64(app.port.trim()) ?? 22
+    let identity = if app.identity.trim().len() == 0 { "" } else { expand_home(app.identity)? }
+    Connection {
+        id: id.clone()
+        protocol: "sftp"
+        nickname: app.nickname.trim()
+        host: app.host.trim()
+        port
+        username: app.username.trim()
+        identity
+        path: app.path.trim()
+        last_used_ns
+    }
+}
+
+priv fn form_connection_id(app: App) -> str {
+    if app.protocol == 1 {
+        let aws_region = if app.aws_region.trim().len() == 0 { "us-east-1" } else { app.aws_region.trim() }
+        if app.aws_profile.trim().len() > 0 {
+            return Connection.s3_profile_id(app.aws_profile.trim(), aws_region, app.endpoint.trim())
+        }
+        return Connection.s3_id(app.access_key.trim(), aws_region, app.endpoint.trim())
+    }
+    let port = std.num.parse_u64(app.port.trim()) ?? 22
+    Connection.sftp_id(app.host.trim(), port, app.username.trim())
+}
+
+priv fn save_connection(mut app: App) -> str needs { std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost } {
+    let .Some(original) = History.find(app.history, app.editing_id) else {
+        App.fail(mut app, "connection is gone")
+        return ""
+    }
+    let id = form_connection_id(app)
+    if id != original.id && History.find(app.history, id) is .Some(_) {
+        App.fail(mut app, "that connection is already in history")
+        return ""
+    }
+    let built = connection_from_form(app, id, original.last_used_ns) catch {
+        e => {
+            App.fail(mut app, e.message)
+            return ""
+        }
+    }
+    if built.identity.len() > 0 {
+        let present = std.sys.Fs.exists(built.identity) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !present {
+            App.fail(mut app, "private key file was not found")
+            return ""
+        }
+    }
+    let typed = if built.protocol == "s3" { app.secret_key.trim() } else { app.password.trim() }
+    let keep_secret = built.protocol == original.protocol && (built.protocol != "s3" || (built.aws_profile.len() == 0 && original.aws_profile.len() == 0))
+    let secret = if typed.len() > 0 {
+        typed
+    } else if keep_secret {
+        load_secret(original.id)
+    } else {
+        ""
+    }
+    if built.protocol == "s3" && built.aws_profile.len() == 0 && secret.len() == 0 {
+        App.fail(mut app, "enter the secret key")
+        return ""
+    }
+    if typed.len() > 0 || (built.id != original.id && secret.len() > 0) {
+        remember_secret(mut app, built.id, secret)
+        if app.error.len() > 0 { return "" }
+    }
+    if built.id != original.id {
+        drop_secret(original.id) catch {
+            e => {
+                App.fail(mut app, e.message)
+                return ""
+            }
+        }
+    }
+    let saved = built.clone()
+    History.revise(mut app.history, original.id, move built)
+    persist_history(app.history) catch {
+        e => {
+            App.fail(mut app, e.message)
+            return ""
+        }
+    }
+    if app.session is .Some(session) && session.connection.id == original.id && saved.id == original.id {
+        let next = session.clone()
+        next.connection = saved.clone()
+        app.session = .Some(next)
+    }
+    app.password = ""
+    app.secret_key = ""
+    saved.id
+}
+
+priv fn remove_connection(mut app: App, id: str) needs { std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost } {
+    app.error = ""
+    History.forget(mut app.history, id)
+    drop_secret(id) catch {
+        e => App.fail(mut app, e.message)
+    }
+    persist_history(app.history) catch {
+        e => App.fail(mut app, e.message)
+    }
+    if app.editing_id == id {
+        app.connect_open = false
+        app.editing_id = ""
+    }
+    if app.error.len() == 0 { App.ok(mut app, "Removed from history") }
 }
 
 priv fn profile_labels(app: App) -> Vec<str> {
@@ -1003,6 +1196,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             app.error = ""
             app.more_tab = 0
         }
+        .EditConnection(id) => show_edit(mut app, id),
         .Protocol(i) => {
             app.protocol = i
             app.protocol_open = false
@@ -1018,6 +1212,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .Back => {
             if app.connect_open {
                 app.connect_open = false
+                app.editing_id = ""
                 app.protocol_open = false
                 app.profile_open = false
                 app.error = ""
@@ -1081,18 +1276,39 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         }
         .Connect => {
             app.login_retry = false
-            if app.protocol == 1 { connect_s3(mut app) } else { connect_sftp(mut app) }
+            if app.editing_id.len() > 0 {
+                let id = save_connection(mut app)
+                if id.len() > 0 {
+                    app.editing_id = id.clone()
+                    reconnect(mut app, id)
+                }
+            } else if app.protocol == 1 {
+                connect_s3(mut app)
+            } else {
+                connect_sftp(mut app)
+            }
+        }
+        .SaveConnection => {
+            let id = save_connection(mut app)
+            if id.len() > 0 {
+                app.connect_open = false
+                app.editing_id = ""
+                app.protocol_open = false
+                app.profile_open = false
+                App.ok(mut app, "Connection saved")
+            }
         }
         .Reconnect(id) => reconnect(mut app, id),
-        .Forget(id) => {
-            History.forget(mut app.history, id.clone())
-            drop_secret(id) catch {
-                e => App.fail(mut app, e.message)
-            }
-            persist_history(app.history) catch {
-                e => App.fail(mut app, e.message)
-            }
-            App.ok(mut app, "Removed from history")
+        .Forget(id) => ask_forget(mut app, id),
+        .ConfirmForget => {
+            let id = app.forget_id.clone()
+            app.forget_open = false
+            app.forget_id = ""
+            if id.len() > 0 { remove_connection(mut app, id) }
+        }
+        .CancelForget => {
+            app.forget_open = false
+            app.forget_id = ""
         }
         .Open(path) => {
             app.cwd = path
@@ -1178,6 +1394,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             close_overlays(mut app)
             app.screen = .Home
             app.connect_open = false
+            app.editing_id = ""
             app.protocol_open = false
             App.ok(mut app, "Disconnected")
         }
@@ -1185,15 +1402,36 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .Context(path) => {
             app.selected = path.clone()
             app.menu_path = path.clone()
+            app.menu_connection = ""
             app.menu.set_open(true)
             app.rename_open = false
             app.delete_open = false
             app.info_open = false
         }
+        .HistoryContext(id) => {
+            app.menu_connection = id
+            app.menu_path = ""
+            app.menu.set_open(true)
+            app.forget_open = false
+        }
         .CloseMenu => app.menu.close(),
         .MenuPick(index) => {
-            let entries = browser_menu_entries(entry_at(app, app.menu_path))
-            apply_menu_action(mut app, browser_menu_id(entries, index))
+            if app.menu_connection.len() > 0 {
+                let id = app.menu_connection.clone()
+                let action = browser_menu_id(connection_menu_entries(), index)
+                app.menu.close()
+                app.menu_connection = ""
+                if action == "connect" {
+                    reconnect(mut app, id)
+                } else if action == "edit" {
+                    show_edit(mut app, id)
+                } else if action == "remove" {
+                    ask_forget(mut app, id)
+                }
+            } else {
+                let entries = browser_menu_entries(entry_at(app, app.menu_path))
+                apply_menu_action(mut app, browser_menu_id(entries, index))
+            }
         }
         .RenameName(v) => app.rename_name = v,
         .ConfirmRename => confirm_rename(mut app),
@@ -1259,13 +1497,21 @@ priv fn draw_toolbar(app: App, mut v: ui.View<Msg>) {
     let t = ui.Theme.light()
     let bar = v.style(ui.Style {
         bg: .Some(t.surface)
-        pad: ui.Insets.xy(10.0, 8.0)
         border_w: 1.0
         border: .Some(t.border)
     })
     let connected = app.session is .Some(_)
-    v.row("toolbar", ui.Box { gap: 6.0, align: .Center, style: bar }) { mut v =>
-        v.text("brand", "Preen", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, 0) }))
+    // Unified titlebar draws content under the window controls. Keep the
+    // buttons clear of the macOS traffic lights and the Windows caption buttons.
+    let left_pad = if std.os.target() is .MacOs { 78.0 } else { 10.0 }
+    let right_pad = if std.os.target() is .Windows { 140.0 } else { 10.0 }
+    v.row("toolbar", ui.Box {
+        gap: 6.0
+        align: .Center
+        justify: .End
+        pad: ui.Insets { left: left_pad, top: 8.0, right: right_pad, bottom: 8.0 }
+        style: bar
+    }) { mut v =>
         kit_btn(mut v, "open", "Open Connection", .Primary, false, .OpenConnect)
         kit_btn(mut v, "upload", "Upload", .Secondary, !connected, .Upload)
         kit_btn(mut v, "download", "Download", .Secondary, !connected, .Download)
@@ -1292,7 +1538,7 @@ priv fn draw_pathbar(app: App, mut v: ui.View<Msg>) {
     v.row("pathbar", ui.Box { gap: 8.0, align: .Center, style: bar }) { mut v =>
         kit_btn(mut v, "up", "▲", .Ghost, !(app.screen is .Browse), .Up)
         let path = if app.screen is .Browse {
-            app.cwd.clone()
+            display_remote_path(app.cwd)
         } else if app.screen is .Transfers {
             "Transfers"
         } else {
@@ -1345,7 +1591,7 @@ pub fn App.draw(app: App, mut v: ui.View<Msg>) {
             draw_status(app.clone(), mut v)
         }
         draw_overlays(app, mut v)
-        if app.screen is .Browse && !app.connect_open && !app.login_open && !app.menu.open && !app.rename_open && !app.delete_open && !app.info_open && !app.mkdir_open {
+        if app.screen is .Browse && !app.connect_open && !app.login_open && !app.menu.open && !app.rename_open && !app.delete_open && !app.info_open && !app.mkdir_open && !app.forget_open {
             v.key(ui.KeyIn.Space, ui.Mods {}, .Preview)
         }
     }
@@ -1353,7 +1599,11 @@ pub fn App.draw(app: App, mut v: ui.View<Msg>) {
 
 priv fn draw_overlays(app: App, mut v: ui.View<Msg>) {
     draw_connect_dialog(app, mut v)
-    let entries = browser_menu_entries(entry_at(app, app.menu_path))
+    let entries = if app.menu_connection.len() > 0 {
+        connection_menu_entries()
+    } else {
+        browser_menu_entries(entry_at(app, app.menu_path))
+    }
     ui.kit.menu_with(mut v, "file-menu", app.menu, entries.view_of(), .Light, ui.kit.MenuConfig {
         width: 200.0
         dismiss_on_outside: true
@@ -1378,7 +1628,7 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) {
         let t = ui.Theme.light()
         if selected_entry(app) is .Some(entry) {
             labeled_info(mut v, "info-name", "Name", entry.name)
-            labeled_info(mut v, "info-path", "Path", entry.path)
+            labeled_info(mut v, "info-path", "Path", display_remote_path(entry.path))
             labeled_info(mut v, "info-kind", "Kind", if entry.dir { "Folder" } else { "File" })
             labeled_info(mut v, "info-size", "Size", format_size(entry.size, entry.dir))
             let modified = if entry.modified.len() == 0 { "—" } else { entry.modified.clone() }
@@ -1395,6 +1645,15 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) {
         v.row("mkdir-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             kit_btn(mut v, "mkdir-cancel", "Cancel", .Secondary, false, .CancelMkdir)
             kit_btn(mut v, "mkdir-ok", "Create", .Primary, false, .ConfirmMkdir)
+        }
+    }
+    ui.kit.dialog(mut v, "forget-dialog", app.forget_open, "Remove Connection", .Light, .CancelForget) { mut v =>
+        let t = ui.Theme.light()
+        let name = if History.find(app.history, app.forget_id) is .Some(found) { Connection.title(found) } else { "this connection" }
+        v.text("forget-copy", "Remove $name from history?", v.style(ui.Style { color: .Some(t.text) }))
+        v.row("forget-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "forget-cancel", "Cancel", .Secondary, false, .CancelForget)
+            kit_btn(mut v, "forget-ok", "Remove", .Primary, false, .ConfirmForget)
         }
     }
     ui.kit.dialog(mut v, "login-dialog", app.login_open, "AWS Login", .Light, .CancelLogin) { mut v =>
@@ -1444,7 +1703,7 @@ priv fn draw_home(app: App, mut v: ui.View<Msg>) {
         header_cell(mut v, "h-proto", "Protocol", .Fixed { pt: 80.0 })
         header_cell(mut v, "h-loc", "Location", .Fixed { pt: 260.0 })
         header_cell(mut v, "h-path", "Path", .Fixed { pt: 140.0 })
-        header_cell(mut v, "h-act", "", .Fixed { pt: 72.0 })
+        header_cell(mut v, "h-act", "", .Fixed { pt: 148.0 })
     }
     ui.kit.divider_h(mut v, "hist-div", .Light)
     let rows = History.filtered(app.history, app.query)
@@ -1456,14 +1715,18 @@ priv fn draw_home(app: App, mut v: ui.View<Msg>) {
             let c = rows[i].clone()
             let row_bg = if i % 2 == 0 { t.surface } else { t.bg }
             v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 4.0) }) }) { mut v =>
+                v.on_right_click(Msg.HistoryContext(c.id.clone()))
                 v.row("name", ui.Box { w: .Fill, align: .Center }) { mut v =>
                     v.button_styled("open", Connection.title(c.clone()), v.style(ui.Style { color: .Some(t.text), bg: .Some(row_bg) }), Msg.Reconnect(c.id.clone()))
                 }
                 v.text_box("proto", c.protocol.clone(), .Fixed { pt: 80.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
                 v.text_box("loc", Connection.subtitle(c.clone()), .Fixed { pt: 260.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
-                let path = if c.path.len() == 0 { "—" } else { c.path.clone() }
+                let path = if c.path.len() == 0 { "—" } else { display_remote_path(c.path) }
                 v.text_box("path", path, .Fixed { pt: 140.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
-                kit_btn(mut v, "forget", "Remove", .Ghost, false, Msg.Forget(c.id.clone()))
+                v.row("acts", ui.Box { w: .Fixed { pt: 148.0 }, gap: 4.0, align: .Center, justify: .End }) { mut v =>
+                    kit_btn(mut v, "edit", "Edit", .Ghost, false, Msg.EditConnection(c.id.clone()))
+                    kit_btn(mut v, "forget", "Remove", .Ghost, false, Msg.Forget(c.id.clone()))
+                }
             }
         }
     }
@@ -1485,6 +1748,9 @@ priv fn draw_connect_primary(app: App, mut v: ui.View<Msg>) {
         }
         labeled(mut v, "username", "Username", app.username.clone(), |move s| Msg.Username(s))
         labeled(mut v, "password", "Password", app.password.clone(), |move s| Msg.Password(s))
+        if app.editing_id.len() > 0 {
+            v.text("password-hint", "Leave the password blank to keep the saved password.", v.style(ui.Style { color: .Some(t.muted) }))
+        }
     } else {
         v.row("profile-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             connect_label(mut v, "profile-label", "AWS profile")
@@ -1503,6 +1769,9 @@ priv fn draw_connect_primary(app: App, mut v: ui.View<Msg>) {
         if app.aws_profile.len() == 0 {
             labeled(mut v, "access", "Access key", app.access_key.clone(), |move s| Msg.AccessKey(s))
             labeled(mut v, "secret", "Secret key", app.secret_key.clone(), |move s| Msg.SecretKey(s))
+            if app.editing_id.len() > 0 {
+                v.text("secret-hint", "Leave the secret key blank to keep the saved secret.", v.style(ui.Style { color: .Some(t.muted) }))
+            }
         } else {
             v.row("manual-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.text("using-profile", "Using saved profile ${app.aws_profile}", v.style(ui.Style { color: .Some(t.muted) }))
@@ -1558,7 +1827,8 @@ priv fn draw_connect_dialog(app: App, mut v: ui.View<Msg>) {
                 v.col("panel", ui.Box { style: panel_st, w: .Fill, max_w: 520.0, h: .Hug, gap: 12.0 }) { mut v =>
                     v.describe_dialog()
                     v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
-                    v.text("connect-title", "Open Connection", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, 0) }))
+                    let title = if app.editing_id.len() > 0 { "Edit Connection" } else { "Open Connection" }
+                    v.text("connect-title", title, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, 0) }))
                     v.row("proto-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                         connect_label(mut v, "proto-label", "Connection")
                         v.col("proto-select", ui.Box { w: .Fill }) { mut v =>
@@ -1576,6 +1846,9 @@ priv fn draw_connect_dialog(app: App, mut v: ui.View<Msg>) {
                     }
                     v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                         kit_btn(mut v, "back", "Cancel", .Secondary, false, .Back)
+                        if app.editing_id.len() > 0 {
+                            kit_btn(mut v, "save-connection", "Save", .Secondary, false, .SaveConnection)
+                        }
                         kit_btn(mut v, "connect", "Connect", .Primary, false, .Connect)
                     }
                 }
@@ -1612,7 +1885,7 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) {
                     t.bg
                 }
                 let kind = if e.dir { "Folder" } else { "File" }
-                let name = if e.dir { "${e.name}/" } else { e.name.clone() }
+                let name = e.name.clone()
                 v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 3.0) }) }) { mut v =>
                     v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
                         draw_file_icon(mut v, "ico", e.name.clone(), e.dir)

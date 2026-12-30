@@ -4,7 +4,7 @@ Package {
     entry: "preen.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random]
-    windows: Windows { product: "Preen", description: "SFTP and S3 file transfer, inspired by CyberDuck" }
+    windows: Windows { icon: "assets/preen.ico", product: "Preen", description: "SFTP and S3 file transfer, inspired by CyberDuck" }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

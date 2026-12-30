@@ -21,6 +21,15 @@ pub fn browser_menu_entries(entry: Option<Entry>) -> Vec<ui.kit.MenuEntry> {
     out
 }
 
+pub fn connection_menu_entries() -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = []
+    out.push(.Action { id: "connect", label: "Connect" })
+    out.push(.Action { id: "edit", label: "Edit" })
+    out.push(.Separator)
+    out.push(.Action { id: "remove", label: "Remove", destructive: true })
+    out
+}
+
 pub fn browser_menu_id(entries: Vec<ui.kit.MenuEntry>, index: u32) -> str {
     let i = index.to_u64()
     if i >= entries.len() { return "" }

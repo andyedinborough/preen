@@ -21,6 +21,13 @@ test "folder menu skips edit and empty space offers folder actions" {
     assert browser_menu_id(empty, 2) == "refresh"
 }
 
+test "connection menu offers connect, edit, and remove" {
+    let entries = connection_menu_entries()
+    assert browser_menu_id(entries, 0) == "connect"
+    assert browser_menu_id(entries, 1) == "edit"
+    assert browser_menu_id(entries, 3) == "remove"
+}
+
 test "edit watch notices a save by time or size" {
     assert !edit_changed(10, 4, 10, 4)
     assert edit_changed(10, 4, 11, 4)

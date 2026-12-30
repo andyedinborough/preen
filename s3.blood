@@ -348,7 +348,7 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
                             }
                             let leaf = leaf_name(trimmed)
                             if leaf.len() > 0 {
-                                out.push(Entry { name: leaf, path: "/$bucket/$p", dir: true, size: 0, modified: "" })
+                                out.push(Entry { name: leaf, path: "/$bucket/$trimmed", dir: true, size: 0, modified: "" })
                             }
                         }
                     }

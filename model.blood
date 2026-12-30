@@ -117,6 +117,17 @@ pub fn History.forget(mut h: History, id: str) {
     h.connections = kept
 }
 
+/// Replace `old_id` with `c`. A different id drops any connection that already uses it.
+pub fn History.revise(mut h: History, old_id: str, move c: Connection) {
+    let kept: Vec<Connection> = []
+    for old in h.connections {
+        if old.id != old_id && old.id != c.id { kept.push(old.clone()) }
+    }
+    h.connections = kept
+    h.connections.push(move c)
+    History.sort_recent(mut h)
+}
+
 pub fn History.sort_recent(mut h: History) {
     h.connections.sort_by { a, b =>
         if a.last_used_ns > b.last_used_ns {
