@@ -252,19 +252,7 @@ priv fn export_creds(profile: str, aws_region: str) -> AwsCreds needs { std.sys.
     std.sys.arg(mut cmd, profile)
     std.sys.arg(mut cmd, "--format")
     std.sys.arg(mut cmd, "process")
-    let extra: Vec<(str, str)> = []
-    extra.push(("AWS_REGION", aws_region.clone()))
-    extra.push(("AWS_DEFAULT_REGION", aws_region.clone()))
-    extra.push(("AWS_PAGER", ""))
-    let env: Vec<str> = []
-    for pair in std.sys.Env.vars() {
-        if pair.0 == "AWS_REGION" || pair.0 == "AWS_DEFAULT_REGION" || pair.0 == "AWS_PAGER" { continue }
-        env.push("${pair.0}=${pair.1}")
-    }
-    for add in extra {
-        env.push("${add.0}=${add.1}")
-    }
-    cmd.env = .Some(env)
+    cmd.env = .Some(aws_cli_env(aws_region))
     std.sys.timeout(mut cmd, 20_000_000_000)
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { .. } => fail Fail.of("could not run the AWS CLI")
@@ -292,6 +280,133 @@ pub fn parse_exported_creds(text: str, aws_region: str) -> AwsCreds fails { Fail
         fail Fail.of("AWS CLI returned empty credentials")
     }
     AwsCreds { access_key: access, secret_key: secret, session_token: token, aws_region: aws_region.clone() }
+}
+
+/// True when the AWS CLI says this profile must sign in again with `aws login`.
+pub fn login_required(message: str) -> bool {
+    let lower = std.text.ascii_lower_str(message)
+    if lower.contains("aws login") { return true }
+    lower.contains("session has expired") && lower.contains("reauthenticate")
+}
+
+priv fn aws_cli_env(aws_region: str) -> Vec<str> needs { std.sys.Env } {
+    let extra: Vec<(str, str)> = []
+    extra.push(("AWS_REGION", aws_region.clone()))
+    extra.push(("AWS_DEFAULT_REGION", aws_region.clone()))
+    extra.push(("AWS_PAGER", ""))
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 == "AWS_REGION" || pair.0 == "AWS_DEFAULT_REGION" || pair.0 == "AWS_PAGER" { continue }
+        env.push("${pair.0}=${pair.1}")
+    }
+    for add in extra {
+        env.push("${add.0}=${add.1}")
+    }
+    env
+}
+
+pub fn login_exit_path() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    std.path.join(ensure_work_dir()?, "aws-login.exit")
+}
+
+priv fn write_login_wrapper() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let dir = ensure_work_dir()?
+    if std.os.target() is .Windows {
+        let path = std.path.join(dir, "aws-login.cmd")
+        let script = "@echo off\r\n\"%~1\" login --profile \"%~2\" --no-cli-pager\r\necho %ERRORLEVEL%> \"%~3\"\r\n"
+        std.sys.write_text(path, script) catch {
+            std.sys.IoError { .. } => fail Fail.of("could not write the AWS login helper")
+        }
+        return path
+    }
+    let path = std.path.join(dir, "aws-login")
+    let script = "#!/bin/sh\n\"$$1\" login --profile \"$$2\" --no-cli-pager\nprintf '%s\\n' \"$$?\" > \"$$3\"\n"
+    std.sys.write_text(path, script) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write the AWS login helper")
+    }
+    chmod_login_wrapper(path)?
+    path
+}
+
+priv fn chmod_login_wrapper(path: str) -> () needs { std.sys.Process } fails { Fail } {
+    if std.os.target() is .Windows { return }
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "700")
+    std.sys.arg(mut chmod, path)
+    let out = std.sys.Process.run_status(chmod) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not mark the AWS login helper executable")
+    }
+    if !succeeded(out.status) { fail Fail.of("could not mark the AWS login helper executable") }
+}
+
+priv fn release_login(move detached: Result<u32, std.sys.IoDetachError>) -> () needs { std.sys.Process } fails { Fail } {
+    match move detached {
+        .Ok(_) => (),
+        .Err(err) => abort_login(move err)?
+    }
+}
+
+priv fn abort_login(move err: std.sys.IoDetachError) -> () needs { std.sys.Process } fails { Fail } {
+    std.sys.IoChild.abort(move err.child)
+    fail Fail.of("could not start AWS login")
+}
+
+/// Start `aws login` for one saved profile. The helper writes the exit code when login finishes.
+pub fn start_aws_login(profile: str) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let name = profile.trim()
+    if name.len() == 0 || name.starts_with("-") {
+        fail Fail.of("invalid AWS profile name")
+    }
+    let aws = aws_bin()?
+    let helper = write_login_wrapper()?
+    let exit_path = login_exit_path()?
+    match (try std.sys.Fs.remove(exit_path)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    let cmd = if std.os.target() is .Windows {
+        let started = std.sys.command("cmd")
+        std.sys.arg(mut started, "/C")
+        std.sys.arg(mut started, helper)
+        std.sys.arg(mut started, aws)
+        std.sys.arg(mut started, name)
+        std.sys.arg(mut started, exit_path)
+        started
+    } else {
+        let started = std.sys.command("/bin/sh")
+        std.sys.arg(mut started, helper)
+        std.sys.arg(mut started, aws)
+        std.sys.arg(mut started, name)
+        std.sys.arg(mut started, exit_path)
+        started
+    }
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 == "AWS_PAGER" { continue }
+        env.push("${pair.0}=${pair.1}")
+    }
+    env.push("AWS_PAGER=")
+    cmd.env = .Some(env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not start AWS login")
+    }
+    let pid = std.sys.IoChild.pid(child)
+    release_login(std.sys.IoChild.detach(move child))?
+    pid
+}
+
+pub fn read_login_exit() -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    let path = login_exit_path() ?? return .None
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { return .None }
+    let text = std.sys.Fs.read_text(path) ?? return .Some(1)
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    .Some(std.num.parse_u64(text.trim()) ?? 1)
 }
 
 /// Resolve a saved profile from static keys, then the AWS CLI.

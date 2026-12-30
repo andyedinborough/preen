@@ -12,7 +12,7 @@ pub fn session_sftp(c: Connection, secret: str) -> SftpTarget {
         port: c.port
         username: c.username.clone()
         password: secret.clone()
-        identity: ""
+        identity: c.identity.clone()
     }
 }
 
@@ -69,5 +69,13 @@ pub fn remote_delete(session: Session, remote: str, dir: bool) -> () needs { std
         s3_delete(session_s3(session.connection, session.secret, session.session_token), remote, dir)?
     } else {
         sftp_delete(session_sftp(session.connection, session.secret), remote, dir)?
+    }
+}
+
+pub fn remote_rename(session: Session, remote: str, dest: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.protocol == "s3" {
+        s3_rename(session_s3(session.connection, session.secret, session.session_token), remote, dest, dir)?
+    } else {
+        sftp_rename(session_sftp(session.connection, session.secret), remote, dest)?
     }
 }

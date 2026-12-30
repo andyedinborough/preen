@@ -47,6 +47,57 @@ pub fn succeeded(status: std.sys.Exit) -> bool {
     status is .Code { code: 0 }
 }
 
+priv fn release_preview(move detached: Result<u32, std.sys.IoDetachError>) -> () needs { std.sys.Process } fails { Fail } {
+    match move detached {
+        .Ok(_) => (),
+        .Err(err) => abort_preview(move err)?
+    }
+}
+
+priv fn abort_preview(move err: std.sys.IoDetachError) -> () needs { std.sys.Process } fails { Fail } {
+    std.sys.IoChild.abort(move err.child)
+    fail Fail.of("could not start Quick Look")
+}
+
+pub fn preview_local_file(path: str) -> u32 needs { std.sys.Process } fails { Fail } {
+    if path.len() == 0 { fail Fail.of("nothing to preview") }
+    if std.os.target() is .Windows {
+        open_local_file(path)?
+        return 0
+    }
+    let cmd = std.sys.command("/usr/bin/qlmanage")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, path)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not start Quick Look")
+    }
+    let pid = std.sys.IoChild.pid(child)
+    release_preview(std.sys.IoChild.detach(move child))?
+    pid
+}
+
+pub fn open_local_file(path: str) -> () needs { std.sys.Process } fails { Fail } {
+    if path.len() == 0 { fail Fail.of("nothing to open") }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("cmd")
+        std.sys.arg(mut cmd, "/C")
+        std.sys.arg(mut cmd, "start")
+        std.sys.arg(mut cmd, "")
+        std.sys.arg(mut cmd, path)
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail Fail.of("could not open the file")
+        }
+        if !succeeded(out.status) { fail Fail.of("could not open the file") }
+        return
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not open the file")
+    }
+    if !succeeded(out.status) { fail Fail.of("could not open the file") }
+}
+
 pub fn chmod_private(path: str) needs { std.sys.Process } {
     if path.len() == 0 { return }
     if std.os.target() is .Windows { return }

@@ -10,6 +10,16 @@ pub struct Entry {
     pub modified: str = ""
 }
 
+/// A remote file opened for editing. Saves are uploaded back to `remote`.
+@derive(Eq)
+pub struct EditWatch {
+    pub local: str
+    pub remote: str
+    pub name: str
+    pub modified_ns: i64 = 0
+    pub size: u64 = 0
+}
+
 /// A saved connection. Secrets stay in the keychain, keyed by `id`.
 @derive(std.Json, Eq, Show)
 pub struct Connection {
@@ -19,6 +29,7 @@ pub struct Connection {
     pub host: str = ""
     pub port: u64 = 22
     pub username: str = ""
+    pub identity: str = ""
     pub path: str = ""
     pub aws_region: str = ""
     pub aws_profile: str = ""

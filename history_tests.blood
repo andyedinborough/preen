@@ -58,6 +58,26 @@ test "filter matches nickname, host, and protocol" {
     assert History.filtered(h, "").len() == 3
 }
 
+test "history keeps an SFTP private key path" {
+    provide { std.sys.MemFs } {
+        let h = History {}
+        let c = Connection {
+            id: "sftp-key"
+            protocol: "sftp"
+            host: "example.test"
+            username: "andy"
+            identity: "/tmp/login-key"
+            last_used_ns: 10
+        }
+        History.remember(mut h, move c)
+        save_history("/preen/history.json", h)?
+        let loaded = load_history("/preen/history.json")?
+        assert loaded.connections[0].identity == "/tmp/login-key"
+        let target = session_sftp(loaded.connections[0].clone(), "")
+        assert target.identity == "/tmp/login-key"
+    }
+}
+
 test "history round-trips through a JSON file" {
     provide { std.sys.MemFs } {
         let h = History {}
@@ -67,5 +87,16 @@ test "history round-trips through a JSON file" {
         assert loaded.connections.len() == 1
         assert loaded.connections[0].id == "a"
         assert loaded.connections[0].host == "example.test"
+        assert loaded.connections[0].identity == ""
+    }
+}
+
+test "old history without a private key still loads" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/preen")?
+        std.sys.write_text("/preen/history.json", "{\"connections\":[{\"id\":\"a\",\"protocol\":\"sftp\",\"host\":\"example.test\",\"username\":\"andy\"}]}")?
+        let loaded = load_history("/preen/history.json")?
+        assert loaded.connections.len() == 1
+        assert loaded.connections[0].identity == ""
     }
 }

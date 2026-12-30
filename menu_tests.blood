@@ -1,0 +1,28 @@
+namespace preen
+
+test "file menu includes open, edit, download, rename, delete, and info" {
+    let entries = browser_menu_entries(.Some(Entry { name: "notes.txt", path: "/notes.txt", dir: false }))
+    assert browser_menu_id(entries, 0) == "open"
+    assert browser_menu_id(entries, 1) == "edit"
+    assert browser_menu_id(entries, 2) == "download"
+    assert browser_menu_id(entries, 4) == "rename"
+    assert browser_menu_id(entries, 5) == "delete"
+    assert browser_menu_id(entries, 7) == "info"
+}
+
+test "folder menu skips edit and empty space offers folder actions" {
+    let folder = browser_menu_entries(.Some(Entry { name: "docs", path: "/docs", dir: true }))
+    assert browser_menu_id(folder, 0) == "open"
+    assert browser_menu_id(folder, 1) == "download"
+    assert browser_menu_id(folder, 3) == "rename"
+    let empty = browser_menu_entries(.None)
+    assert browser_menu_id(empty, 0) == "upload"
+    assert browser_menu_id(empty, 1) == "mkdir"
+    assert browser_menu_id(empty, 2) == "refresh"
+}
+
+test "edit watch notices a save by time or size" {
+    assert !edit_changed(10, 4, 10, 4)
+    assert edit_changed(10, 4, 11, 4)
+    assert edit_changed(10, 4, 10, 8)
+}

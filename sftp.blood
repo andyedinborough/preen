@@ -40,9 +40,191 @@ priv fn run_sftp(target: SftpTarget, batch: str) -> str needs { std.sys.Env, std
     run_sftp_for(target, batch, 60_000_000_000)?
 }
 
+priv struct SshAgent {
+    sock: str
+    pid: str
+}
+
+priv fn parse_ssh_agent(text: str) -> (str, str) fails { Fail } {
+    let sock = ""
+    let pid = ""
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("SSH_AUTH_SOCK=") {
+            sock = agent_field(trimmed, "SSH_AUTH_SOCK=")
+        }
+        if trimmed.starts_with("SSH_AGENT_PID=") {
+            pid = agent_field(trimmed, "SSH_AGENT_PID=")
+        }
+    }
+    if sock.len() == 0 || pid.len() == 0 {
+        fail Fail.of("could not start a private SSH agent")
+    }
+    (sock, pid)
+}
+
+priv fn agent_field(line: str, prefix: str) -> str {
+    let rest: view str = line[prefix.len()..line.len()]
+    let owned = rest.to_owned()
+    let cut = std.text.find(owned, ";") ?? owned.len()
+    let value: view str = owned[0..cut]
+    value.to_owned().trim()
+}
+
+priv fn askpass_env(secret_path: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let extra: Vec<(str, str)> = []
+    extra.push(("PREEN_ASKPASS_FILE", secret_path.clone()))
+    extra.push(("SSH_ASKPASS", askpass_path()?))
+    extra.push(("SSH_ASKPASS_REQUIRE", "force"))
+    extra.push(("DISPLAY", ":0"))
+    extra
+}
+
+priv fn run_askpass_tool(program: str, args: Vec<str>, secret_path: str, timeout_ns: u64) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env_entries(askpass_env(secret_path)?))
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not unlock the private key")
+    }
+    if out.timed_out || !succeeded(out.status) {
+        fail Fail.of("could not unlock the private key")
+    }
+}
+
+priv fn verify_key_passphrase(identity: str, secret_path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let keygen = tool("ssh-keygen")?
+    let args: Vec<str> = []
+    args.push("-y")
+    args.push("-f")
+    args.push(identity.clone())
+    run_askpass_tool(keygen, args, secret_path, 10_000_000_000)?
+}
+
+priv fn release_agent(move detached: Result<u32, std.sys.IoDetachError>) -> () needs { std.sys.Process } fails { Fail } {
+    match move detached {
+        .Ok(_) => (),
+        .Err(err) => abort_agent(move err)?
+    }
+}
+
+priv fn abort_agent(move err: std.sys.IoDetachError) -> () needs { std.sys.Process } fails { Fail } {
+    std.sys.IoChild.abort(move err.child)
+    fail Fail.of("could not start a private SSH agent")
+}
+
+priv fn start_ssh_agent() -> SshAgent needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let agent_bin = tool("ssh-agent")?
+    let sock = std.path.join(ensure_work_dir()?, "agent-${std.sys.Clock.now()}.sock")
+    let cmd = std.sys.command(agent_bin)
+    std.sys.arg(mut cmd, "-D")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, sock)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not start a private SSH agent")
+    }
+    let pid = std.sys.IoChild.pid(child)
+    release_agent(std.sys.IoChild.detach(move child))?
+    let started = std.sys.Clock.now()
+    let ready = false
+    while !ready {
+        let present = std.sys.Fs.exists(sock) catch {
+            std.sys.IoError { .. } => false
+        }
+        if present {
+            ready = true
+        } else if std.sys.Clock.now() - started > 2_000_000_000 {
+            kill_pid(pid)
+            match (try std.sys.Fs.remove(sock)) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            fail Fail.of("could not start a private SSH agent")
+        } else {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    SshAgent { sock, pid: "$pid" }
+}
+
+priv fn stop_ssh_agent(agent: SshAgent) needs { std.sys.Fs, std.sys.Process } {
+    if agent.pid.len() > 0 {
+        let pid = std.num.parse_u64(agent.pid) ?? 0
+        kill_pid(pid.to_u32())
+    }
+    if agent.sock.len() > 0 {
+        match (try std.sys.Fs.remove(agent.sock)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn unlock_identity(identity: str, secret_path: str, agent: SshAgent) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let add = tool("ssh-add")?
+    let cmd = std.sys.command(add)
+    std.sys.arg(mut cmd, identity)
+    let extra = askpass_env(secret_path)?
+    extra.push(("SSH_AUTH_SOCK", agent.sock.clone()))
+    extra.push(("SSH_AGENT_PID", agent.pid.clone()))
+    cmd.env = .Some(env_entries(extra))
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not unlock the private key")
+    }
+    if out.timed_out || !succeeded(out.status) {
+        fail Fail.of("could not unlock the private key")
+    }
+}
+
+priv fn cleanup_sftp(batch_path: str, secret_path: str, agent: SshAgent) needs { std.sys.Fs, std.sys.Process } {
+    stop_ssh_agent(agent)
+    remove_work_file(secret_path)
+    remove_work_file(batch_path)
+}
+
+priv fn fail_sftp(batch_path: str, secret_path: str, agent: SshAgent, move err: Fail) -> str needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    cleanup_sftp(batch_path, secret_path, agent)
+    fail err
+}
+
 priv fn run_sftp_for(target: SftpTarget, batch: str, timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
-    let sftp = tool("sftp")?
     let batch_path = write_work_file("sftp-batch", batch)?
+    let secret_path = ""
+    let agent = SshAgent { sock: "", pid: "" }
+    let unlocked = target.identity.len() > 0 && target.password.len() > 0
+    if target.password.len() > 0 {
+        secret_path = match (try write_work_file("sftp-secret", target.password)) {
+            .Ok(path) => path,
+            .Err(e) => return fail_sftp(batch_path, secret_path, agent, move e)?
+        }
+        chmod_private(secret_path)
+    }
+    if unlocked {
+        match (try verify_key_passphrase(target.identity, secret_path)) {
+            .Ok(_) => (),
+            .Err(e) => return fail_sftp(batch_path, secret_path, agent, move e)?
+        }
+        agent = match (try start_ssh_agent()) {
+            .Ok(started) => started,
+            .Err(e) => return fail_sftp(batch_path, secret_path, agent, move e)?
+        }
+        match (try unlock_identity(target.identity, secret_path, agent.clone())) {
+            .Ok(_) => (),
+            .Err(e) => return fail_sftp(batch_path, secret_path, agent, move e)?
+        }
+    }
+    let outcome = try execute_sftp(target, batch_path, timeout_ns, secret_path, agent.clone(), unlocked)
+    cleanup_sftp(batch_path, secret_path, agent)
+    match outcome {
+        .Ok(text) => text,
+        .Err(e) => fail e
+    }
+}
+
+priv fn execute_sftp(target: SftpTarget, batch_path: str, timeout_ns: u64, secret_path: str, agent: SshAgent, unlocked: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let sftp = tool("sftp")?
     let cmd = std.sys.command(sftp)
     std.sys.arg(mut cmd, "-b")
     std.sys.arg(mut cmd, batch_path)
@@ -51,43 +233,46 @@ priv fn run_sftp_for(target: SftpTarget, batch: str, timeout_ns: u64) -> str nee
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, "StrictHostKeyChecking=accept-new")
     if target.identity.len() > 0 {
+        let present = std.sys.Fs.exists(target.identity) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !present { fail Fail.of("private key file was not found") }
         std.sys.arg(mut cmd, "-i")
-        std.sys.arg(mut cmd, target.identity.clone())
+        std.sys.arg(mut cmd, target.identity)
         std.sys.arg(mut cmd, "-o")
         std.sys.arg(mut cmd, "IdentitiesOnly=yes")
     }
     let extra: Vec<(str, str)> = []
-    let secret_path = ""
-    if target.password.len() == 0 {
+    if unlocked {
+        extra.push(("SSH_AUTH_SOCK", agent.sock.clone()))
+        extra.push(("SSH_AGENT_PID", agent.pid.clone()))
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "BatchMode=yes")
+    } else if target.password.len() == 0 {
         std.sys.arg(mut cmd, "-o")
         std.sys.arg(mut cmd, "BatchMode=yes")
     } else {
-        secret_path = write_work_file("sftp-secret", target.password.clone())?
         extra.push(("PREEN_ASKPASS_FILE", secret_path.clone()))
         extra.push(("SSH_ASKPASS_REQUIRE", "force"))
         extra.push(("DISPLAY", ":0"))
     }
     std.sys.arg(mut cmd, userhost(target))
-    let ran = if target.password.len() > 0 && std.sys.which("sshpass", .AllowScripts) is .Some(sshpass) {
+    if !unlocked && target.password.len() > 0 && std.sys.which("sshpass", .AllowScripts) is .Some(sshpass) {
         let wrapped = std.sys.command(sshpass)
         std.sys.arg(mut wrapped, "-e")
         std.sys.arg(mut wrapped, sftp)
-        for a in cmd.args { std.sys.arg(mut wrapped, a.clone()) }
+        for a in cmd.args { std.sys.arg(mut wrapped, a) }
         extra.push(("SSHPASS", target.password.clone()))
         wrapped.env = .Some(env_entries(extra))
         std.sys.timeout(mut wrapped, timeout_ns)
-        finish_sftp(wrapped)?
-    } else {
-        if target.password.len() > 0 {
-            extra.push(("SSH_ASKPASS", askpass_path()?))
-        }
-        cmd.env = .Some(env_entries(extra))
-        std.sys.timeout(mut cmd, timeout_ns)
-        finish_sftp(cmd)?
+        return finish_sftp(wrapped)?
     }
-    remove_work_file(batch_path)
-    if secret_path.len() > 0 { remove_work_file(secret_path) }
-    ran
+    if !unlocked && target.password.len() > 0 {
+        extra.push(("SSH_ASKPASS", askpass_path()?))
+    }
+    cmd.env = .Some(env_entries(extra))
+    std.sys.timeout(mut cmd, timeout_ns)
+    finish_sftp(cmd)?
 }
 
 priv fn finish_sftp(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Fail } {
@@ -206,7 +391,18 @@ pub fn sftp_mkdir(target: SftpTarget, remote: str) -> () needs { std.sys.Env, st
 }
 
 pub fn sftp_delete(target: SftpTarget, remote: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if dir {
+        let kids = sftp_list(target, remote)?
+        for kid in kids {
+            sftp_delete(target, kid.path, kid.dir)?
+        }
+    }
     let verb = if dir { "rmdir" } else { "rm" }
     let batch = "$verb ${sftp_quote(remote)}\n"
+    let _ = run_sftp(target, batch)?
+}
+
+pub fn sftp_rename(target: SftpTarget, remote: str, dest: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let batch = "rename ${sftp_quote(remote)} ${sftp_quote(dest)}\n"
     let _ = run_sftp(target, batch)?
 }

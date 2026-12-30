@@ -3,7 +3,6 @@ namespace preen
 @derive(Copy, Eq)
 pub enum Screen {
     Home
-    Connect
     Browse
     Transfers
 }
@@ -14,12 +13,16 @@ pub enum Msg {
     FileQuery(str)
     OpenConnect
     Protocol(u64)
+    ToggleProtocol
+    MoreTab(u64)
     Back
     Nickname(str)
     Host(str)
     Port(str)
     Username(str)
     Password(str)
+    Identity(str)
+    PickIdentity
     Path(str)
     AccessKey(str)
     SecretKey(str)
@@ -48,6 +51,20 @@ pub enum Msg {
     ResumeTransfer
     ClearTransfers
     Pump
+    Context(str)
+    CloseMenu
+    MenuPick(u32)
+    RenameName(str)
+    ConfirmRename
+    CancelRename
+    ConfirmDelete
+    CancelDelete
+    CloseInfo
+    ConfirmMkdir
+    CancelMkdir
+    Preview
+    ConfirmLogin
+    CancelLogin
 }
 
 pub struct App {
@@ -57,12 +74,16 @@ pub struct App {
     pub file_query: str = ""
     pub status: str = "Ready"
     pub error: str = ""
+    pub connect_open: bool = false
     pub protocol: u64 = 0
+    pub protocol_open: bool = false
+    pub more_tab: u64 = 0
     pub nickname: str = ""
     pub host: str = ""
     pub port: str = "22"
     pub username: str = ""
     pub password: str = ""
+    pub identity: str = ""
     pub path: str = ""
     pub access_key: str = ""
     pub secret_key: str = ""
@@ -82,6 +103,22 @@ pub struct App {
     pub worker_id: str = ""
     pub next_transfer: u64 = 1
     pub pump_armed: bool = false
+    pub menu: ui.kit.MenuState = ui.kit.MenuState {}
+    pub menu_path: str = ""
+    pub rename_open: bool = false
+    pub rename_name: str = ""
+    pub delete_open: bool = false
+    pub info_open: bool = false
+    pub mkdir_open: bool = false
+    pub edits: Vec<EditWatch> = []
+    pub preview_pid: u32 = 0
+    pub preview_remote: str = ""
+    pub login_open: bool = false
+    pub login_profile: str = ""
+    pub login_reconnect_id: str = ""
+    pub login_retry: bool = false
+    pub login_pid: u32 = 0
+    pub login_started_ns: i64 = 0
 }
 
 pub fn App.fresh() -> App needs { std.sys.Env, std.sys.Fs } {
@@ -149,11 +186,40 @@ priv fn open_session(mut app: App, move session: Session) needs { std.sys.Env, s
             app.cwd = home
             app.session = .Some(session)
             app.screen = .Browse
+            app.connect_open = false
+            app.protocol_open = false
+            app.profile_open = false
             app.selected = ""
             app.file_query = ""
             App.reload(mut app)
         }
         .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn pick_identity(mut app: App) needs { std.sys.Env, std.sys.Fs, ui.desktop.Host } {
+    let start = match (try ssh_dir()) {
+        .Ok(path) => path
+        .Err(_) => ""
+    }
+    let directory: Option<str> = if start.len() > 0 {
+        let present = std.sys.Fs.exists(start) catch {
+            std.sys.IoError { .. } => false
+        }
+        if present { .Some(start) } else { .None }
+    } else {
+        .None
+    }
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Choose a private key")
+        prompt: .Some("Choose")
+        directory
+        can_choose_files: true
+        can_choose_directories: false
+        allows_multiple: false
+    }) ?? .None
+    if picked is .Some(paths) && paths.len() > 0 {
+        app.identity = paths[0].clone()
     }
 }
 
@@ -164,6 +230,17 @@ priv fn connect_sftp(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     let port = std.num.parse_u64(app.port.trim()) ?? 22
     let id = Connection.sftp_id(app.host.trim(), port, app.username.trim())
+    let identity = if app.identity.trim().len() == 0 {
+        ""
+    } else {
+        match (try expand_home(app.identity)) {
+            .Ok(path) => path,
+            .Err(e) => {
+                App.fail(mut app, e.message)
+                return
+            }
+        }
+    }
     let c = Connection {
         id: id.clone()
         protocol: "sftp"
@@ -171,10 +248,26 @@ priv fn connect_sftp(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         host: app.host.trim()
         port
         username: app.username.trim()
+        identity
         path: app.path.trim()
         last_used_ns: std.time.wall_ns()
     }
-    remember_secret(mut app, c.id, app.password.clone())
+    if c.identity.len() > 0 {
+        let present = std.sys.Fs.exists(c.identity) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !present {
+            App.fail(mut app, "private key file was not found")
+            return
+        }
+    }
+    if app.password.trim().len() > 0 {
+        remember_secret(mut app, c.id, app.password.clone())
+    } else {
+        drop_secret(c.id) catch {
+            e => App.fail(mut app, e.message)
+        }
+    }
     if app.error.len() > 0 { return }
     remember_history(mut app, c.clone())
     if app.error.len() > 0 { return }
@@ -207,7 +300,7 @@ priv fn connect_s3(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
                     session_token: creds.session_token.clone()
                 })
             }
-            .Err(e) => App.fail(mut app, e.message)
+            .Err(e) => offer_aws_login(mut app, app.aws_profile.trim(), "", e.message)
         }
         return
     }
@@ -252,21 +345,22 @@ priv fn reconnect(mut app: App, id: str) needs { std.sys.Env, std.sys.Fs, std.sy
                 })
             }
             .Err(e) => {
-                app.screen = .Connect
+                show_connect(mut app)
                 app.protocol = 1
                 app.nickname = c.nickname.clone()
                 app.aws_profile = c.aws_profile.clone()
                 app.aws_region = c.aws_region.clone()
                 app.endpoint = c.endpoint.clone()
                 app.path = c.path.clone()
-                App.fail(mut app, e.message)
+                app.more_tab = if c.endpoint.len() > 0 { 1 } else { 0 }
+                offer_aws_login(mut app, c.aws_profile.clone(), c.id.clone(), e.message)
             }
         }
         return
     }
     let secret = load_secret(c.id)
     if c.protocol == "s3" && secret.len() == 0 {
-        app.screen = .Connect
+        show_connect(mut app)
         app.protocol = 1
         app.nickname = c.nickname.clone()
         app.aws_profile = ""
@@ -274,18 +368,360 @@ priv fn reconnect(mut app: App, id: str) needs { std.sys.Env, std.sys.Fs, std.sy
         app.aws_region = c.aws_region.clone()
         app.endpoint = c.endpoint.clone()
         app.path = c.path.clone()
+        app.more_tab = if c.endpoint.len() > 0 { 1 } else { 0 }
         App.fail(mut app, "enter the secret key to reconnect")
         return
     }
     remember_history(mut app, c.clone())
-    open_session(mut app, Session { connection: c, secret })
+    open_session(mut app, Session { connection: c.clone(), secret })
+    if app.error.len() > 0 && c.protocol == "sftp" {
+        show_connect(mut app)
+        app.protocol = 0
+        app.nickname = c.nickname.clone()
+        app.host = c.host.clone()
+        app.port = "${c.port}"
+        app.username = c.username.clone()
+        app.identity = c.identity.clone()
+        app.path = c.path.clone()
+        app.password = ""
+        app.more_tab = if c.identity.len() > 0 { 1 } else { 0 }
+    }
 }
 
 priv fn selected_entry(app: App) -> Option<Entry> {
+    entry_at(app, app.selected)
+}
+
+priv fn entry_at(app: App, path: str) -> Option<Entry> {
+    if path.len() == 0 { return .None }
     for e in app.entries {
-        if e.path == app.selected { return .Some(e.clone()) }
+        if e.path == path { return .Some(e.clone()) }
     }
     .None
+}
+
+priv fn close_overlays(mut app: App) {
+    app.menu.close()
+    app.rename_open = false
+    app.delete_open = false
+    app.info_open = false
+    app.mkdir_open = false
+    app.login_open = false
+}
+
+priv fn offer_aws_login(mut app: App, profile: str, reconnect_id: str, message: str) {
+    if login_required(message) && !app.login_retry {
+        app.login_open = true
+        app.login_profile = profile.clone()
+        app.login_reconnect_id = reconnect_id.clone()
+        app.error = ""
+        app.status = "AWS session expired"
+        return
+    }
+    if app.login_retry && login_required(message) {
+        App.fail(mut app, "AWS login did not finish")
+        return
+    }
+    App.fail(mut app, message.clone())
+}
+
+priv fn confirm_aws_login(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    app.login_open = false
+    let profile = app.login_profile.clone()
+    if profile.len() == 0 {
+        App.fail(mut app, "choose an AWS profile")
+        return
+    }
+    App.ok(mut app, "Complete AWS login in the browser")
+    match (try start_aws_login(profile)) {
+        .Ok(pid) => {
+            app.login_pid = pid
+            app.login_started_ns = std.time.wall_ns()
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn finish_aws_login(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } {
+    app.login_pid = 0
+    app.login_started_ns = 0
+    app.login_retry = true
+    if app.login_reconnect_id.len() > 0 {
+        reconnect(mut app, app.login_reconnect_id.clone())
+    } else {
+        connect_s3(mut app)
+    }
+    app.login_retry = false
+    app.login_reconnect_id = ""
+}
+
+priv fn poll_aws_login(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } {
+    if app.login_pid == 0 { return }
+    if read_login_exit() is .Some(code) {
+        if code == 0 {
+            finish_aws_login(mut app)
+        } else {
+            app.login_pid = 0
+            app.login_started_ns = 0
+            App.fail(mut app, "AWS login did not finish")
+        }
+        return
+    }
+    if app.login_started_ns > 0 && std.time.wall_ns() - app.login_started_ns > 600_000_000_000 {
+        kill_pid(app.login_pid)
+        app.login_pid = 0
+        app.login_started_ns = 0
+        App.fail(mut app, "AWS login timed out")
+    }
+}
+
+priv fn edit_local_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let dir = edit_dir()?
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not create the edit folder")
+    }
+    std.path.join(dir, safe_local_name(name))
+}
+
+priv fn preview_local_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let dir = preview_dir()?
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not create the preview folder")
+    }
+    std.path.join(dir, safe_local_name(name))
+}
+
+priv fn close_preview(mut app: App) needs { std.sys.Process } {
+    if app.preview_pid != 0 { kill_pid(app.preview_pid) }
+    app.preview_pid = 0
+    app.preview_remote = ""
+}
+
+priv fn preview_selected(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(app.screen is .Browse) { return }
+    let .Some(entry) = selected_entry(app) else {
+        App.fail(mut app, "select a file to preview")
+        return
+    }
+    if entry.dir {
+        App.fail(mut app, "select a file to preview")
+        return
+    }
+    if pid_alive(app.preview_pid) && app.preview_remote == entry.path {
+        close_preview(mut app)
+        App.ok(mut app, "Closed preview")
+        return
+    }
+    close_preview(mut app)
+    let .Some(session) = app.session.clone() else {
+        App.fail(mut app, "not connected")
+        return
+    }
+    match (try preview_local_path(entry.name)) {
+        .Ok(local) => {
+            match (try remote_download(session, entry.path, local.clone())) {
+                .Ok(_) => {
+                    match (try preview_local_file(local)) {
+                        .Ok(pid) => {
+                            app.preview_pid = pid
+                            app.preview_remote = entry.path.clone()
+                            App.ok(mut app, "Previewing ${entry.name}")
+                        }
+                        .Err(e) => App.fail(mut app, e.message)
+                    }
+                }
+                .Err(e) => App.fail(mut app, e.message)
+            }
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn fetch_remote_file(app: App, entry: Entry) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let .Some(session) = app.session.clone() else { fail Fail.of("not connected") }
+    if entry.dir { fail Fail.of("choose a file to open") }
+    let local = edit_local_path(entry.name)?
+    remote_download(session, entry.path, local.clone())?
+    local
+}
+
+priv fn remember_edit(mut app: App, local: str, entry: Entry) needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(local) catch {
+        std.sys.IoError { .. } => return
+    }
+    let kept: Vec<EditWatch> = []
+    for watch in app.edits {
+        if watch.remote != entry.path { kept.push(watch.clone()) }
+    }
+    kept.push(EditWatch {
+        local: local.clone()
+        remote: entry.path.clone()
+        name: entry.name.clone()
+        modified_ns: st.modified.ns
+        size: st.len
+    })
+    app.edits = kept
+}
+
+priv fn poll_edits(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    if app.edits.len() == 0 { return }
+    let .Some(session) = app.session.clone() else { return }
+    let connection_id = session.connection.id.clone()
+    let connection_title = Connection.title(session.connection)
+    let next: Vec<EditWatch> = []
+    for watch in app.edits {
+        let st = std.sys.Fs.lstat(watch.local) catch {
+            std.sys.IoError { .. } => {
+                next.push(watch.clone())
+                continue
+            }
+        }
+        if edit_changed(watch.modified_ns, watch.size, st.modified.ns, st.len) {
+            let id = "t${app.next_transfer}"
+            app.next_transfer += 1
+            enqueue_transfer(mut app, Transfer {
+                id
+                name: watch.name.clone()
+                direction: "upload"
+                local: watch.local.clone()
+                remote: watch.remote.clone()
+                dir: false
+                size: st.len
+                connection_id: connection_id.clone()
+                connection_title: connection_title.clone()
+            })
+            next.push(EditWatch {
+                local: watch.local.clone()
+                remote: watch.remote.clone()
+                name: watch.name.clone()
+                modified_ns: st.modified.ns
+                size: st.len
+            })
+            App.ok(mut app, "Uploading saved ${watch.name}")
+        } else {
+            next.push(watch.clone())
+        }
+    }
+    app.edits = next
+}
+
+priv fn open_remote_entry(mut app: App, entry: Entry) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if entry.dir {
+        app.cwd = entry.path.clone()
+        app.selected = ""
+        App.reload(mut app)
+        return
+    }
+    match (try fetch_remote_file(app, entry)) {
+        .Ok(local) => {
+            open_local_file(local) catch {
+                e => App.fail(mut app, e.message)
+            }
+            if app.error.len() == 0 { App.ok(mut app, "Opened ${entry.name}") }
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn edit_remote_entry(mut app: App, entry: Entry) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if entry.dir {
+        App.fail(mut app, "choose a file to edit")
+        return
+    }
+    match (try fetch_remote_file(app, entry)) {
+        .Ok(local) => {
+            open_local_file(local) catch {
+                e => App.fail(mut app, e.message)
+            }
+            if app.error.len() == 0 {
+                remember_edit(mut app, local, entry)
+                App.ok(mut app, "Editing ${entry.name}. Save in the editor to upload.")
+            }
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn apply_menu_action(mut app: App, action: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    app.menu.close()
+    if action == "refresh" {
+        App.reload(mut app)
+        return
+    }
+    if action == "upload" {
+        let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            can_choose_files: true
+            can_choose_directories: true
+            allows_multiple: true
+        }) ?? .None
+        if picked is .Some(paths) { queue_uploads(mut app, paths) }
+        return
+    }
+    if action == "mkdir" {
+        app.mkdir_open = true
+        return
+    }
+    let .Some(entry) = entry_at(app, app.menu_path) else {
+        App.fail(mut app, "select a file or folder")
+        return
+    }
+    app.selected = entry.path.clone()
+    if action == "open" {
+        open_remote_entry(mut app, entry)
+    } else if action == "edit" {
+        edit_remote_entry(mut app, entry)
+    } else if action == "download" {
+        queue_download(mut app, entry)
+    } else if action == "rename" {
+        app.rename_name = entry.name.clone()
+        app.rename_open = true
+    } else if action == "delete" {
+        app.delete_open = true
+    } else if action == "info" {
+        app.info_open = true
+    }
+}
+
+priv fn confirm_rename(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(session) = app.session.clone() else { return }
+    let .Some(entry) = selected_entry(app) else {
+        App.fail(mut app, "select an item to rename")
+        return
+    }
+    let name = app.rename_name.trim()
+    if !valid_leaf_name(name) {
+        App.fail(mut app, "enter a file name without slashes")
+        return
+    }
+    if name == entry.name {
+        app.rename_open = false
+        return
+    }
+    let dest = rename_remote(entry.path, name)
+    match (try remote_rename(session, entry.path, dest, entry.dir)) {
+        .Ok(_) => {
+            app.rename_open = false
+            app.selected = dest
+            App.reload(mut app)
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn confirm_delete(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    app.delete_open = false
+    let .Some(session) = app.session.clone() else { return }
+    let .Some(entry) = selected_entry(app) else {
+        App.fail(mut app, "select an item to delete")
+        return
+    }
+    match (try remote_delete(session, entry.path, entry.dir)) {
+        .Ok(_) => {
+            app.selected = ""
+            App.reload(mut app)
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
 }
 
 priv fn visible_entries(app: App) -> Vec<Entry> {
@@ -428,8 +864,9 @@ priv fn start_next_transfer(mut app: App) needs { std.sys.Env, std.sys.Fs, std.s
 
 priv fn pump_queue(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     poll_worker(mut app)
+    poll_edits(mut app)
     start_next_transfer(mut app)
-    let busy = app.worker_id.len() > 0 || Queue.running(app.queue) is .Some(_) || (app.session is .Some(_) && Queue.next_waiting(app.queue, "") is .Some(_))
+    let busy = app.login_pid != 0 || app.edits.len() > 0 || app.worker_id.len() > 0 || Queue.running(app.queue) is .Some(_) || (app.session is .Some(_) && Queue.next_waiting(app.queue, "") is .Some(_))
     if busy {
         ui.Cmds.after(mut cmds, std.time.millis(250), .Pump)
         app.pump_armed = true
@@ -532,6 +969,19 @@ priv fn queue_uploads(mut app: App, paths: Vec<str>) needs { std.sys.Env, std.sy
     App.ok(mut app, "Queued ${paths.len()} upload(s)")
 }
 
+priv fn show_connect(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    app.connect_open = true
+    app.protocol_open = false
+    app.profile_open = false
+    app.profiles = load_saved_profiles() ?? app.profiles
+    if app.aws_profile.len() == 0 {
+        app.aws_profile = preferred_profile(app.profiles)
+    }
+    if app.aws_profile.len() > 0 && app.aws_region.trim().len() == 0 {
+        app.aws_region = profile_aws_region(app.profiles, app.aws_profile)
+    }
+}
+
 priv fn profile_labels(app: App) -> Vec<str> {
     let labels: Vec<str> = []
     for p in app.profiles {
@@ -549,25 +999,34 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .Query(v) => app.query = v,
         .FileQuery(v) => app.file_query = v,
         .OpenConnect => {
-            app.screen = .Connect
+            show_connect(mut app)
             app.error = ""
-            app.profile_open = false
-            app.profiles = load_saved_profiles() ?? app.profiles.clone()
-            if app.aws_profile.len() == 0 {
-                app.aws_profile = preferred_profile(app.profiles.clone())
-            }
-            if app.aws_profile.len() > 0 && app.aws_region.trim().len() == 0 {
-                app.aws_region = profile_aws_region(app.profiles.clone(), app.aws_profile.clone())
-            }
+            app.more_tab = 0
         }
         .Protocol(i) => {
             app.protocol = i
+            app.protocol_open = false
+            app.profile_open = false
+            app.more_tab = 0
             app.error = ""
         }
-        .Back => {
-            app.screen = if app.session is .Some(_) { .Browse } else { .Home }
-            app.error = ""
+        .ToggleProtocol => {
+            app.protocol_open = !app.protocol_open
             app.profile_open = false
+        }
+        .MoreTab(i) => app.more_tab = i,
+        .Back => {
+            if app.connect_open {
+                app.connect_open = false
+                app.protocol_open = false
+                app.profile_open = false
+                app.error = ""
+                if app.status == "Failed" { app.status = "Ready" }
+            } else {
+                app.screen = if app.session is .Some(_) { .Browse } else { .Home }
+                app.error = ""
+                app.profile_open = false
+            }
         }
         .ShowTransfers => {
             app.screen = .Transfers
@@ -581,19 +1040,27 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             persist_app_queue(mut app)
             App.ok(mut app, "Cleared completed transfers")
         }
-        .Pump => app.pump_armed = false,
+        .Pump => {
+            app.pump_armed = false
+            poll_aws_login(mut app)
+        },
         .Nickname(v) => app.nickname = v,
         .Host(v) => app.host = v,
         .Port(v) => app.port = v,
         .Username(v) => app.username = v,
         .Password(v) => app.password = v,
+        .Identity(v) => app.identity = v,
+        .PickIdentity => pick_identity(mut app),
         .Path(v) => app.path = v,
         .AccessKey(v) => app.access_key = v,
         .SecretKey(v) => app.secret_key = v,
         .AwsRegion(v) => app.aws_region = v,
         .Endpoint(v) => app.endpoint = v,
         .Folder(v) => app.folder = v,
-        .ToggleProfiles => app.profile_open = !app.profile_open,
+        .ToggleProfiles => {
+            app.profile_open = !app.profile_open
+            app.protocol_open = false
+        }
         .PickProfile(i) => {
             app.profile_open = false
             if i < app.profiles.len() {
@@ -613,6 +1080,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             App.ok(mut app, "${app.profiles.len()} AWS profiles")
         }
         .Connect => {
+            app.login_retry = false
             if app.protocol == 1 { connect_s3(mut app) } else { connect_sftp(mut app) }
         }
         .Reconnect(id) => reconnect(mut app, id),
@@ -696,24 +1164,67 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             }
         }
         .Delete => {
-            let .Some(session) = app.session.clone() else { return }
-            let .Some(entry) = selected_entry(app.clone()) else {
+            let .Some(_) = selected_entry(app.clone()) else {
                 App.fail(mut app, "select an item to delete")
                 return
             }
-            match (try remote_delete(session, entry.path, entry.dir)) {
+            app.delete_open = true
+        }
+        .Disconnect => {
+            app.session = .None
+            app.entries = []
+            app.edits = []
+            close_preview(mut app)
+            close_overlays(mut app)
+            app.screen = .Home
+            app.connect_open = false
+            app.protocol_open = false
+            App.ok(mut app, "Disconnected")
+        }
+        .Preview => preview_selected(mut app),
+        .Context(path) => {
+            app.selected = path.clone()
+            app.menu_path = path.clone()
+            app.menu.set_open(true)
+            app.rename_open = false
+            app.delete_open = false
+            app.info_open = false
+        }
+        .CloseMenu => app.menu.close(),
+        .MenuPick(index) => {
+            let entries = browser_menu_entries(entry_at(app, app.menu_path))
+            apply_menu_action(mut app, browser_menu_id(entries, index))
+        }
+        .RenameName(v) => app.rename_name = v,
+        .ConfirmRename => confirm_rename(mut app),
+        .CancelRename => app.rename_open = false,
+        .ConfirmDelete => confirm_delete(mut app),
+        .CancelDelete => app.delete_open = false,
+        .CloseInfo => app.info_open = false,
+        .ConfirmMkdir => {
+            app.mkdir_open = false
+            let .Some(session) = app.session.clone() else { return }
+            if app.folder.trim().len() == 0 {
+                App.fail(mut app, "folder name is required")
+                pump_queue(mut app, mut cmds)
+                return
+            }
+            let remote = join_remote(app.cwd, app.folder.trim())
+            match (try remote_mkdir(session, remote)) {
                 .Ok(_) => {
-                    app.selected = ""
+                    app.folder = ""
                     App.reload(mut app)
                 }
                 .Err(e) => App.fail(mut app, e.message)
             }
         }
-        .Disconnect => {
-            app.session = .None
-            app.entries = []
-            app.screen = .Home
-            App.ok(mut app, "Disconnected")
+        .CancelMkdir => app.mkdir_open = false,
+        .ConfirmLogin => confirm_aws_login(mut app),
+        .CancelLogin => {
+            app.login_open = false
+            app.login_profile = ""
+            app.login_reconnect_id = ""
+            App.ok(mut app, "AWS login cancelled")
         }
     }
     pump_queue(mut app, mut cmds)
@@ -782,8 +1293,6 @@ priv fn draw_pathbar(app: App, mut v: ui.View<Msg>) {
         kit_btn(mut v, "up", "▲", .Ghost, !(app.screen is .Browse), .Up)
         let path = if app.screen is .Browse {
             app.cwd.clone()
-        } else if app.screen is .Connect {
-            "Open Connection"
         } else if app.screen is .Transfers {
             "Transfers"
         } else {
@@ -822,18 +1331,88 @@ priv fn draw_status(app: App, mut v: ui.View<Msg>) {
 pub fn App.draw(app: App, mut v: ui.View<Msg>) {
     let t = ui.Theme.light()
     let root = v.style(ui.Style { bg: .Some(t.bg) })
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        draw_toolbar(app.clone(), mut v)
-        draw_pathbar(app.clone(), mut v)
-        v.col("body", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut v =>
-            match app.screen {
-                .Home => draw_home(app.clone(), mut v),
-                .Connect => draw_connect(app.clone(), mut v),
-                .Browse => draw_browse(app.clone(), mut v),
-                .Transfers => draw_transfers(app.clone(), mut v)
+    v.stack("shell", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.col("root", ui.Box { h: .Fill }) { mut v =>
+            draw_toolbar(app.clone(), mut v)
+            draw_pathbar(app.clone(), mut v)
+            v.col("body", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut v =>
+                match app.screen {
+                    .Home => draw_home(app.clone(), mut v),
+                    .Browse => draw_browse(app.clone(), mut v),
+                    .Transfers => draw_transfers(app.clone(), mut v)
+                }
             }
+            draw_status(app.clone(), mut v)
         }
-        draw_status(app, mut v)
+        draw_overlays(app, mut v)
+        if app.screen is .Browse && !app.connect_open && !app.login_open && !app.menu.open && !app.rename_open && !app.delete_open && !app.info_open && !app.mkdir_open {
+            v.key(ui.KeyIn.Space, ui.Mods {}, .Preview)
+        }
+    }
+}
+
+priv fn draw_overlays(app: App, mut v: ui.View<Msg>) {
+    draw_connect_dialog(app, mut v)
+    let entries = browser_menu_entries(entry_at(app, app.menu_path))
+    ui.kit.menu_with(mut v, "file-menu", app.menu, entries.view_of(), .Light, ui.kit.MenuConfig {
+        width: 200.0
+        dismiss_on_outside: true
+    }, .CloseMenu, { i => Msg.MenuPick(i) })
+    ui.kit.dialog(mut v, "rename-dialog", app.rename_open, "Rename", .Light, .CancelRename) { mut v =>
+        labeled(mut v, "rename-name", "Name", app.rename_name.clone(), |move s| Msg.RenameName(s))
+        v.row("rename-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "rename-cancel", "Cancel", .Secondary, false, .CancelRename)
+            kit_btn(mut v, "rename-ok", "Rename", .Primary, false, .ConfirmRename)
+        }
+    }
+    ui.kit.dialog(mut v, "delete-dialog", app.delete_open, "Delete", .Light, .CancelDelete) { mut v =>
+        let t = ui.Theme.light()
+        let name = if selected_entry(app) is .Some(entry) { entry.name.clone() } else { "this item" }
+        v.text("delete-copy", "Delete $name from the server?", v.style(ui.Style { color: .Some(t.text) }))
+        v.row("delete-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "delete-cancel", "Cancel", .Secondary, false, .CancelDelete)
+            kit_btn(mut v, "delete-ok", "Delete", .Primary, false, .ConfirmDelete)
+        }
+    }
+    ui.kit.dialog(mut v, "info-dialog", app.info_open, "Info", .Light, .CloseInfo) { mut v =>
+        let t = ui.Theme.light()
+        if selected_entry(app) is .Some(entry) {
+            labeled_info(mut v, "info-name", "Name", entry.name)
+            labeled_info(mut v, "info-path", "Path", entry.path)
+            labeled_info(mut v, "info-kind", "Kind", if entry.dir { "Folder" } else { "File" })
+            labeled_info(mut v, "info-size", "Size", format_size(entry.size, entry.dir))
+            let modified = if entry.modified.len() == 0 { "—" } else { entry.modified.clone() }
+            labeled_info(mut v, "info-mod", "Modified", modified)
+        } else {
+            v.text("info-empty", "Select a file or folder.", v.style(ui.Style { color: .Some(t.muted) }))
+        }
+        v.row("info-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "info-close", "Close", .Primary, false, .CloseInfo)
+        }
+    }
+    ui.kit.dialog(mut v, "mkdir-dialog", app.mkdir_open, "New Folder", .Light, .CancelMkdir) { mut v =>
+        labeled(mut v, "mkdir-name", "Name", app.folder.clone(), |move s| Msg.Folder(s))
+        v.row("mkdir-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "mkdir-cancel", "Cancel", .Secondary, false, .CancelMkdir)
+            kit_btn(mut v, "mkdir-ok", "Create", .Primary, false, .ConfirmMkdir)
+        }
+    }
+    ui.kit.dialog(mut v, "login-dialog", app.login_open, "AWS Login", .Light, .CancelLogin) { mut v =>
+        let t = ui.Theme.light()
+        let profile = if app.login_profile.len() == 0 { "this profile" } else { app.login_profile.clone() }
+        v.text("login-copy", "The AWS session for $profile has expired. Sign in again?", v.style(ui.Style { color: .Some(t.text) }))
+        v.row("login-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "login-cancel", "Cancel", .Secondary, false, .CancelLogin)
+            kit_btn(mut v, "login-ok", "Sign In", .Primary, false, .ConfirmLogin)
+        }
+    }
+}
+
+priv fn labeled_info(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let t = ui.Theme.light()
+    v.row("$key-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.text_box("$key-label", label, .Fixed { pt: 72.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+        v.text("$key-value", value, v.style(ui.Style { color: .Some(t.text) }))
     }
 }
 
@@ -890,47 +1469,118 @@ priv fn draw_home(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_connect(app: App, mut v: ui.View<Msg>) {
+priv fn connect_label(mut v: ui.View<Msg>, key: str, label: str) {
     let t = ui.Theme.light()
-    v.scroll("connect", ui.Box { h: .Fill, pad: ui.Insets.all(18.0) }) { mut v =>
-        ui.kit.panel(mut v, "connect-panel", 16.0, 12.0, .Light) { mut v =>
-            v.text("connect-title", "Open Connection", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, 0) }))
-            ui.kit.segments(mut v, "proto", ["SFTP", "Amazon S3"], app.protocol, 240.0, .Light, { i => Msg.Protocol(i) })
-            labeled(mut v, "nickname", "Nickname", app.nickname.clone(), |move s| Msg.Nickname(s))
-            if app.protocol == 0 {
-                labeled(mut v, "host", "Server", app.host.clone(), |move s| Msg.Host(s))
-                labeled(mut v, "port", "Port", app.port.clone(), |move s| Msg.Port(s))
-                labeled(mut v, "username", "Username", app.username.clone(), |move s| Msg.Username(s))
-                labeled(mut v, "password", "Password", app.password.clone(), |move s| Msg.Password(s))
-            } else {
-                v.row("profile-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    v.text_box("profile-label", "AWS profile", .Fixed { pt: 92.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
-                    let labels = profile_labels(app.clone())
-                    ui.kit.select(mut v, "profile", "No saved profile", labels.view_of(), profile_index(app.clone()), app.profile_open, .Light, .ToggleProfiles, { i => Msg.PickProfile(i) })
-                    kit_btn(mut v, "reload-profiles", "Reload", .Ghost, false, .RefreshProfiles)
-                }
-                if app.profiles.len() == 0 {
-                    v.text("no-profiles", "No saved AWS profiles were found in ~/.aws.", v.style(ui.Style { color: .Some(t.muted) }))
-                } else {
-                    v.text("profile-count", "${app.profiles.len()} saved profiles detected", v.style(ui.Style { color: .Some(t.muted) }))
-                }
-                labeled(mut v, "aws_region", "Region", app.aws_region.clone(), |move s| Msg.AwsRegion(s))
-                labeled(mut v, "endpoint", "Endpoint", app.endpoint.clone(), |move s| Msg.Endpoint(s))
-                if app.aws_profile.len() == 0 {
-                    labeled(mut v, "access", "Access key", app.access_key.clone(), |move s| Msg.AccessKey(s))
-                    labeled(mut v, "secret", "Secret key", app.secret_key.clone(), |move s| Msg.SecretKey(s))
-                } else {
-                    v.row("manual-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        v.text("using-profile", "Using saved profile ${app.aws_profile}", v.style(ui.Style { color: .Some(t.muted) }))
-                        kit_btn(mut v, "manual", "Enter keys instead", .Ghost, false, .UseManualKeys)
+    v.text_box(key, label, .Fixed { pt: 92.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+}
+
+priv fn draw_connect_primary(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    if app.protocol == 0 {
+        v.row("host-port", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            connect_label(mut v, "host-label", "Server")
+            v.field("host", "Server", app.host.clone(), light_field(mut v, .Fill), |move s| Msg.Host(s))
+            v.text_box("port-label", "Port", .Fixed { pt: 36.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+            v.field("port", "Port", app.port.clone(), light_field(mut v, .Fixed { pt: 72.0 }), |move s| Msg.Port(s))
+        }
+        labeled(mut v, "username", "Username", app.username.clone(), |move s| Msg.Username(s))
+        labeled(mut v, "password", "Password", app.password.clone(), |move s| Msg.Password(s))
+    } else {
+        v.row("profile-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            connect_label(mut v, "profile-label", "AWS profile")
+            v.col("profile-select", ui.Box { w: .Fill }) { mut v =>
+                let labels = profile_labels(app.clone())
+                ui.kit.select(mut v, "profile", "No saved profile", labels.view_of(), profile_index(app.clone()), app.profile_open, .Light, .ToggleProfiles, { i => Msg.PickProfile(i) })
+            }
+            kit_btn(mut v, "reload-profiles", "Reload", .Ghost, false, .RefreshProfiles)
+        }
+        if app.profiles.len() == 0 {
+            v.text("no-profiles", "No saved AWS profiles were found in ~/.aws.", v.style(ui.Style { color: .Some(t.muted) }))
+        } else {
+            v.text("profile-count", "${app.profiles.len()} saved profiles detected", v.style(ui.Style { color: .Some(t.muted) }))
+        }
+        labeled(mut v, "aws_region", "Region", app.aws_region.clone(), |move s| Msg.AwsRegion(s))
+        if app.aws_profile.len() == 0 {
+            labeled(mut v, "access", "Access key", app.access_key.clone(), |move s| Msg.AccessKey(s))
+            labeled(mut v, "secret", "Secret key", app.secret_key.clone(), |move s| Msg.SecretKey(s))
+        } else {
+            v.row("manual-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("using-profile", "Using saved profile ${app.aws_profile}", v.style(ui.Style { color: .Some(t.muted) }))
+                kit_btn(mut v, "manual", "Enter keys instead", .Ghost, false, .UseManualKeys)
+            }
+        }
+    }
+}
+
+priv fn draw_connect_more(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let tab = app.more_tab
+    if tab == 0 {
+        labeled(mut v, "nickname", "Nickname", app.nickname.clone(), |move s| Msg.Nickname(s))
+        labeled(mut v, "path", "Path", app.path.clone(), |move s| Msg.Path(s))
+    } else if app.protocol == 0 {
+        v.row("identity-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            connect_label(mut v, "identity-label", "Private key")
+            v.field("identity", "Private key", app.identity.clone(), light_field(mut v, .Fill), |move s| Msg.Identity(s))
+            kit_btn(mut v, "pick-identity", "Choose", .Secondary, false, .PickIdentity)
+        }
+        v.text("identity-hint", "Leave the key blank to use the SSH agent. For an encrypted key, enter its passphrase as the password.", v.style(ui.Style { color: .Some(t.muted) }))
+    } else {
+        labeled(mut v, "endpoint", "Endpoint", app.endpoint.clone(), |move s| Msg.Endpoint(s))
+    }
+}
+
+priv fn draw_connect_dialog(app: App, mut v: ui.View<Msg>) {
+    if !app.connect_open || app.login_open { return }
+    let t = ui.Theme.light()
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.36))
+    })
+    v.stack("connect-dialog", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(.Back)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(t.surface)
+                    border_w: 1.0
+                    border: .Some(t.border)
+                    radius: 8.0
+                    pad: ui.Insets.all(20.0)
+                })
+                v.col("panel", ui.Box { style: panel_st, w: .Fill, max_w: 520.0, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+                    v.text("connect-title", "Open Connection", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, 0) }))
+                    v.row("proto-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        connect_label(mut v, "proto-label", "Connection")
+                        v.col("proto-select", ui.Box { w: .Fill }) { mut v =>
+                            ui.kit.select(mut v, "proto", "SFTP", ["SFTP", "Amazon S3"], .Some(app.protocol), app.protocol_open, .Light, .ToggleProtocol, { i => Msg.Protocol(i) })
+                        }
+                    }
+                    draw_connect_primary(app.clone(), mut v)
+                    ui.kit.divider_h(mut v, "more-div", .Light)
+                    v.text("more-title", "More Options", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, 0) }))
+                    let tabs = if app.protocol == 0 { ["General", "SSH"] } else { ["General", "S3"] }
+                    ui.kit.tabs(mut v, "more-tabs", tabs, app.more_tab, .Underline, .Light, { i => Msg.MoreTab(i) })
+                    draw_connect_more(app.clone(), mut v)
+                    if app.error.len() > 0 {
+                        v.text("connect-error", app.error.clone(), v.style(ui.Style { color: .Some(t.accent) }))
+                    }
+                    v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                        kit_btn(mut v, "back", "Cancel", .Secondary, false, .Back)
+                        kit_btn(mut v, "connect", "Connect", .Primary, false, .Connect)
                     }
                 }
             }
-            labeled(mut v, "path", "Path", app.path.clone(), |move s| Msg.Path(s))
-            v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
-                kit_btn(mut v, "back", "Cancel", .Secondary, false, .Back)
-                kit_btn(mut v, "connect", "Connect", .Primary, false, .Connect)
-            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
         }
     }
 }
@@ -945,32 +1595,38 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) {
     }
     ui.kit.divider_h(mut v, "file-div", .Light)
     let rows = visible_entries(app)
-    v.scroll("files", ui.Box { h: .Fill }) { mut v =>
-        if rows.len() == 0 {
-            v.text("empty-files", "This folder is empty", v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.all(16.0) }))
-        }
-        for i in 0..rows.len() {
-            let e = rows[i].clone()
-            let selected = e.path == app.selected
-            let row_bg = if selected {
-                t.accent.with_alpha(0.16)
-            } else if i % 2 == 0 {
-                t.surface
-            } else {
-                t.bg
+    v.col("files-pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("files", ui.Box { h: .Fill }) { mut v =>
+            if rows.len() == 0 {
+                v.text("empty-files", "This folder is empty", v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.all(16.0) }))
+                v.on_right_click(.Context(""))
             }
-            let kind = if e.dir { "Folder" } else { "File" }
-            let name = if e.dir { "${e.name}/" } else { e.name.clone() }
-            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 3.0) }) }) { mut v =>
-                v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                    draw_file_icon(mut v, "ico", e.name.clone(), e.dir)
-                    v.button_styled("sel", name, v.style(ui.Style { color: .Some(t.text), bg: .Some(row_bg) }), Msg.Select(e.path.clone()))
+            for i in 0..rows.len() {
+                let e = rows[i].clone()
+                let selected = e.path == app.selected
+                let row_bg = if selected {
+                    t.accent.with_alpha(0.16)
+                } else if i % 2 == 0 {
+                    t.surface
+                } else {
+                    t.bg
                 }
-                v.text_box("size", format_size(e.size, e.dir), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
-                v.text_box("kind", kind, .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                let kind = if e.dir { "Folder" } else { "File" }
+                let name = if e.dir { "${e.name}/" } else { e.name.clone() }
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 3.0) }) }) { mut v =>
+                    v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                        draw_file_icon(mut v, "ico", e.name.clone(), e.dir)
+                        v.button_styled("sel", name, v.style(ui.Style { color: .Some(t.text), bg: .Some(row_bg) }), Msg.Select(e.path.clone()))
+                        v.on_right_click(Msg.Context(e.path.clone()))
+                    }
+                    v.text_box("size", format_size(e.size, e.dir), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                    v.text_box("kind", kind, .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                }
+                v.on_right_click(Msg.Context(e.path.clone()))
             }
         }
     }
+    v.on_right_click(.Context(""))
 }
 
 priv fn transfer_progress(t: Transfer) -> f32 {

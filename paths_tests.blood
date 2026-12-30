@@ -37,3 +37,22 @@ test "SFTP quoting escapes quotes and backslashes" {
     assert sftp_quote("/tmp/a b") == "\"/tmp/a b\""
     assert sftp_quote("/tmp/a\"b") == "\"/tmp/a\\\"b\""
 }
+
+test "expand_home rewrites a leading tilde" {
+    provide { std.sys.Host } {
+        let home = home_dir()?
+        assert expand_home("~/keys/login")? == std.path.join(home, "keys/login")
+        assert expand_home("/tmp/login")? == "/tmp/login"
+        assert expand_home("  /tmp/login  ")? == "/tmp/login"
+    }
+}
+
+test "rename keeps the parent folder and rejects path names" {
+    assert valid_leaf_name("notes.txt")
+    assert !valid_leaf_name("")
+    assert !valid_leaf_name("a/b")
+    assert !valid_leaf_name("..")
+    assert rename_remote("/var/log/syslog", "messages") == "/var/log/messages"
+    assert rename_remote("/readme.txt", "notes.txt") == "/notes.txt"
+    assert safe_local_name("a/b:c") == "a_b_c"
+}

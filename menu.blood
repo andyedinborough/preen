@@ -1,0 +1,35 @@
+namespace preen
+
+pub fn browser_menu_entries(entry: Option<Entry>) -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = []
+    if entry is .Some(e) {
+        out.push(.Action { id: "open", label: "Open" })
+        if !e.dir {
+            out.push(.Action { id: "edit", label: "Edit" })
+        }
+        out.push(.Action { id: "download", label: "Download" })
+        out.push(.Separator)
+        out.push(.Action { id: "rename", label: "Rename" })
+        out.push(.Action { id: "delete", label: "Delete", destructive: true })
+        out.push(.Separator)
+        out.push(.Action { id: "info", label: "Info" })
+    } else {
+        out.push(.Action { id: "upload", label: "Upload" })
+        out.push(.Action { id: "mkdir", label: "New Folder" })
+        out.push(.Action { id: "refresh", label: "Refresh" })
+    }
+    out
+}
+
+pub fn browser_menu_id(entries: Vec<ui.kit.MenuEntry>, index: u32) -> str {
+    let i = index.to_u64()
+    if i >= entries.len() { return "" }
+    match entries[i] {
+        ui.kit.MenuEntry.Action { id, label: _, shortcut: _, disabled: _, destructive: _ } => id.clone()
+        ui.kit.MenuEntry.Separator | ui.kit.MenuEntry.SectionHeader { label: _ } => ""
+    }
+}
+
+pub fn edit_changed(modified_ns: i64, size: u64, next_ns: i64, next_size: u64) -> bool {
+    modified_ns != next_ns || size != next_size
+}

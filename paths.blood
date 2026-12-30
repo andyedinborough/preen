@@ -6,6 +6,21 @@ pub fn home_dir() -> str needs { std.sys.Env } fails { Fail } {
     fail Fail.of("HOME is not set")
 }
 
+/// Expand a leading `~/` to the current home directory.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } fails { Fail } {
+    let trimmed = path.trim()
+    if trimmed == "~" { return home_dir()? }
+    if trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let rest: view str = trimmed[2..trimmed.len()]
+        return std.path.join(home_dir()?, rest.to_owned())
+    }
+    trimmed
+}
+
+pub fn ssh_dir() -> str needs { std.sys.Env } fails { Fail } {
+    std.path.join(home_dir()?, ".ssh")
+}
+
 pub fn support_dir() -> str needs { std.sys.Env } fails { Fail } {
     if std.os.target() is .Windows {
         if std.sys.Env.var("APPDATA") is .Some(appdata) && appdata.len() > 0 {
@@ -26,6 +41,44 @@ pub fn transfers_path() -> str needs { std.sys.Env } fails { Fail } {
 
 pub fn work_dir() -> str needs { std.sys.Env } fails { Fail } {
     std.path.join(support_dir()?, "tmp")
+}
+
+pub fn edit_dir() -> str needs { std.sys.Env } fails { Fail } {
+    std.path.join(support_dir()?, "edit")
+}
+
+pub fn preview_dir() -> str needs { std.sys.Env } fails { Fail } {
+    std.path.join(support_dir()?, "preview")
+}
+
+pub fn valid_leaf_name(name: str) -> bool {
+    if name.len() == 0 || name == "." || name == ".." { return false }
+    if name.contains("/") || name.contains("\\") { return false }
+    true
+}
+
+pub fn rename_remote(path: str, name: str) -> str {
+    join_remote(parent_remote(path), name)
+}
+
+pub fn safe_local_name(name: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let next = i + 1
+        while next < name.len() && !name.is_char_boundary(next) {
+            next += 1
+        }
+        if b == '/' || b == '\\' || b == ':' {
+            out.push("_")
+        } else {
+            let ch: view str = name[i..next]
+            out.push(ch.to_owned())
+        }
+        i = next
+    }
+    if out.len() == 0 { "file" } else { out }
 }
 
 pub fn join_remote(base: str, name: str) -> str {

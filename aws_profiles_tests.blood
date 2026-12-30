@@ -74,6 +74,13 @@ test "static credentials include an optional session token" {
     assert found.aws_region == "us-east-1"
 }
 
+test "expired AWS login sessions ask to reauthenticate" {
+    assert login_required("Your session has expired. Please reauthenticate using 'aws login'.")
+    assert login_required("Error when retrieving credentials from login: Please reauthenticate using 'aws login --profile staging'.")
+    assert !login_required("could not export credentials")
+    assert !login_required("AWS CLI is not installed, and this profile has no saved keys")
+}
+
 test "exported process credentials keep the session token" {
     let json = """
         {

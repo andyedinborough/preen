@@ -21,3 +21,10 @@ test "parse_pwd reads the remote working directory" {
     assert parse_pwd("Remote working directory: /Users/andy\n") == "/Users/andy"
     assert parse_pwd("sftp> pwd\n") == "/"
 }
+
+test "parse_ssh_agent reads the socket and pid" {
+    let text = "SSH_AUTH_SOCK=/tmp/preen-agent.sock; export SSH_AUTH_SOCK;\nSSH_AGENT_PID=4242; export SSH_AGENT_PID;\necho Agent pid 4242;\n"
+    let (sock, pid) = parse_ssh_agent(text)?
+    assert sock == "/tmp/preen-agent.sock"
+    assert pid == "4242"
+}

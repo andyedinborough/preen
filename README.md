@@ -6,11 +6,16 @@ It keeps one list of connection history, browses remote folders with native file
 
 ## Features
 
-- SFTP and S3 connections
+- SFTP and S3 connections from an Open Connection dialog
+- Connection type dropdown, primary fields, and More Options tabs
+- SFTP private keys, including passphrase-protected keys
 - Saved AWS profiles from `~/.aws`
+- Expired AWS login sessions ask to confirm, then run `aws login` for the selected profile
 - One connection history list
 - Transfer queue with stop, resume, and clear completed
 - Native file and folder icons
+- Right-click menu to open, edit, download, rename, delete, and inspect files
+- Spacebar Quick Look preview for the selected file
 
 ## Requirements
 

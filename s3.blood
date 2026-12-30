@@ -13,6 +13,7 @@ pub struct S3Op {
     pub bucket: str
     pub key: str
     pub query: str
+    pub copy_source: str = ""
 }
 
 pub struct Signed {
@@ -22,6 +23,7 @@ pub struct Signed {
     pub payload_hash: str
     pub authorization: str
     pub session_token: str = ""
+    pub copy_source: str = ""
 }
 
 priv fn sha256_hex(data: [u8]) -> str {
@@ -159,15 +161,18 @@ pub fn sign_s3(target: S3Target, op: S3Op, payload: [u8], wall: std.time.Timesta
     }
     let canon_query = query.clone()
     let token = target.session_token.clone()
-    let canon_headers = if token.len() == 0 {
-        "host:$host\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\n"
-    } else {
-        "host:$host\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\nx-amz-security-token:$token\n"
+    let copy_source = op.copy_source.clone()
+    let canon_headers = "host:$host\nx-amz-content-sha256:$payload_hash\n"
+    let signed_headers = "host;x-amz-content-sha256"
+    if copy_source.len() > 0 {
+        canon_headers.push("x-amz-copy-source:$copy_source\n")
+        signed_headers.push(";x-amz-copy-source")
     }
-    let signed_headers = if token.len() == 0 {
-        "host;x-amz-content-sha256;x-amz-date"
-    } else {
-        "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    canon_headers.push("x-amz-date:$amz_date\n")
+    signed_headers.push(";x-amz-date")
+    if token.len() > 0 {
+        canon_headers.push("x-amz-security-token:$token\n")
+        signed_headers.push(";x-amz-security-token")
     }
     let canon = "$method\n$canon_uri\n$canon_query\n$canon_headers\n$signed_headers\n$payload_hash"
     let canon_hash = sha256_text(canon)
@@ -180,7 +185,7 @@ pub fn sign_s3(target: S3Target, op: S3Op, payload: [u8], wall: std.time.Timesta
     } else {
         "$url_base$canon_uri?$query"
     }
-    Signed { url, host, amz_date, payload_hash, authorization, session_token: token }
+    Signed { url, host, amz_date, payload_hash, authorization, session_token: token, copy_source }
 }
 
 priv fn curl_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
@@ -216,6 +221,9 @@ priv fn run_curl_for(method: str, signed: Signed, body_path: str, out_path: str,
     cfg.push("header = \"Authorization: ${curl_config_escape(signed.authorization)}\"\n")
     if signed.session_token.len() > 0 {
         cfg.push("header = \"x-amz-security-token: ${curl_config_escape(signed.session_token)}\"\n")
+    }
+    if signed.copy_source.len() > 0 {
+        cfg.push("header = \"x-amz-copy-source: ${curl_config_escape(signed.copy_source)}\"\n")
     }
     cfg.push("output = \"${curl_config_escape(out_path)}\"\n")
     cfg.push("write-out = \"%{http_code}\"\n")
@@ -432,16 +440,136 @@ pub fn s3_mkdir(target: S3Target, remote: str) -> () needs { std.sys.Env, std.sy
     s3_upload(target, empty, "/$bucket/$folder")?
 }
 
-pub fn s3_delete(target: S3Target, remote: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
-    let (bucket, key) = s3_split(remote)
-    if bucket.len() == 0 || key.len() == 0 { fail Fail.of("choose an object to delete") }
-    let object = if dir && !key.ends_with("/") { "$key/" } else { key.clone() }
+priv fn s3_delete_object(target: S3Target, bucket: str, key: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
     let empty: [u8] = []
-    let signed = sign_s3(target, S3Op { method: "DELETE", bucket, key: object, query: "" }, empty, std.sys.Clock.wall())
+    let signed = sign_s3(target, S3Op { method: "DELETE", bucket: bucket.clone(), key: key.clone(), query: "" }, empty, std.sys.Clock.wall())
     let out_path = write_work_file("delete", "")?
     let (status, body) = run_curl("DELETE", signed, "", out_path)?
     remove_work_file(out_path)
     if status != 204 && (status < 200 || status >= 300) {
         let _ = expect_ok(status, body)?
+    }
+}
+
+pub fn s3_delete(target: S3Target, remote: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, key) = s3_split(remote)
+    if bucket.len() == 0 || key.len() == 0 { fail Fail.of("choose an object to delete") }
+    if dir {
+        let prefix = if key.ends_with("/") { key.clone() } else { "$key/" }
+        let keys = s3_list_keys(target, bucket, prefix)?
+        for old_key in keys {
+            s3_delete_object(target, bucket, old_key)?
+        }
+        if !keys.contains(prefix) {
+            s3_delete_object(target, bucket, prefix)?
+        }
+        return
+    }
+    s3_delete_object(target, bucket, key)?
+}
+
+pub fn s3_copy_source(bucket: str, key: str) -> str {
+    "/$bucket/${uri_encode(key, true)}"
+}
+
+pub fn s3_copy(target: S3Target, bucket: str, from_key: str, to_key: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if bucket.len() == 0 || from_key.len() == 0 || to_key.len() == 0 {
+        fail Fail.of("choose a file to rename")
+    }
+    let empty: [u8] = []
+    let signed = sign_s3(target, S3Op {
+        method: "PUT"
+        bucket: bucket.clone()
+        key: to_key.clone()
+        query: ""
+        copy_source: s3_copy_source(bucket, from_key)
+    }, empty, std.sys.Clock.wall())
+    let out_path = write_work_file("copy", "")?
+    let (status, body) = run_curl("PUT", signed, "", out_path)?
+    remove_work_file(out_path)
+    let _ = expect_ok(status, body)?
+}
+
+priv fn parse_object_keys(xml_text: str) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(xml_text))
+    scanner.finish()
+    let in_contents = false
+    let take = false
+    loop {
+        let step = scanner.next() catch {
+            _ => fail Fail.of("S3 object list XML is not valid")
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let name = local_name(token, buf)
+                    if name == "Contents" { in_contents = true }
+                    if in_contents && name == "Key" { take = true }
+                } else if token.kind is .Text && take {
+                    let value = xml.decode(token.content(buf))
+                    if value.len() > 0 { out.push(value) }
+                    take = false
+                } else if token.kind is .EndTag {
+                    let name = local_name(token, buf)
+                    if name == "Key" { take = false }
+                    if name == "Contents" { in_contents = false }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn s3_list_keys(target: S3Target, bucket: str, prefix: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let query = if prefix.len() == 0 {
+        "list-type=2"
+    } else {
+        "list-type=2&prefix=${uri_encode(prefix, false)}"
+    }
+    let empty: [u8] = []
+    let signed = sign_s3(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query }, empty, std.sys.Clock.wall())
+    let out_path = write_work_file("keys", "")?
+    let (status, body) = run_curl("GET", signed, "", out_path)?
+    remove_work_file(out_path)
+    parse_object_keys(expect_ok(status, body)?)?
+}
+
+pub fn s3_rename(target: S3Target, remote: str, dest: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, key) = s3_split(remote)
+    let (dest_bucket, dest_key) = s3_split(dest)
+    if bucket.len() == 0 || key.len() == 0 || dest_bucket != bucket || dest_key.len() == 0 {
+        fail Fail.of("choose a file or folder to rename")
+    }
+    if !dir {
+        s3_copy(target, bucket.clone(), key.clone(), dest_key.clone())?
+        s3_delete(target, remote, false)?
+        return
+    }
+    let from_prefix = if key.ends_with("/") { key.clone() } else { "$key/" }
+    let to_prefix = if dest_key.ends_with("/") { dest_key.clone() } else { "$dest_key/" }
+    let keys = s3_list_keys(target, bucket.clone(), from_prefix.clone())?
+    if keys.len() == 0 {
+        s3_copy(target, bucket.clone(), from_prefix.clone(), to_prefix.clone()) catch {
+            Fail { .. } => s3_mkdir(target, dest)?
+        }
+    }
+    for old_key in keys {
+        let rest = if old_key.starts_with(from_prefix) {
+            let view_rest: view str = old_key[from_prefix.len()..old_key.len()]
+            view_rest.to_owned()
+        } else {
+            old_key.clone()
+        }
+        let new_key = "$to_prefix$rest"
+        s3_copy(target, bucket, old_key, new_key)?
+    }
+    let stale = s3_list_keys(target, bucket.clone(), from_prefix)?
+    for old_key in stale {
+        s3_delete(target, "/$bucket/$old_key", old_key.ends_with("/"))?
     }
 }
