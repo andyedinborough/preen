@@ -1,0 +1,311 @@
+namespace preen
+
+/// A saved AWS profile discovered from the shared config and credentials files.
+@derive(Eq, Show)
+pub struct AwsProfile {
+    pub name: str
+    pub aws_region: str = ""
+    pub has_keys: bool = false
+}
+
+/// Resolved credentials for one S3 session. Never written to history.
+@derive(Eq)
+pub struct AwsCreds {
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str = ""
+    pub aws_region: str = "us-east-1"
+}
+
+@derive(Eq)
+priv struct IniSection {
+    name: str
+    values: Vec<(str, str)>
+}
+
+pub fn aws_config_path() -> str needs { std.sys.Env } fails { Fail } {
+    if std.sys.Env.var("AWS_CONFIG_FILE") is .Some(path) && path.len() > 0 { return path }
+    std.path.join(std.path.join(home_dir()?, ".aws"), "config")
+}
+
+pub fn aws_credentials_path() -> str needs { std.sys.Env } fails { Fail } {
+    if std.sys.Env.var("AWS_SHARED_CREDENTIALS_FILE") is .Some(path) && path.len() > 0 { return path }
+    std.path.join(std.path.join(home_dir()?, ".aws"), "credentials")
+}
+
+priv fn read_optional(path: str) -> str needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { return "" }
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn strip_quotes(value: str) -> str {
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        let inner: view str = value[1..value.len() - 1]
+        return inner.to_owned()
+    }
+    value.clone()
+}
+
+/// Parse a shared AWS INI file into named sections.
+pub fn parse_ini(text: str) -> Vec<(str, Vec<(str, str)>)> {
+    let sections: Vec<IniSection> = []
+    let current = ""
+    let started = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2 {
+            let inner: view str = line[1..line.len() - 1]
+            current = inner.to_owned().trim()
+            started = true
+            sections.push(IniSection { name: current.clone(), values: [] })
+            continue
+        }
+        if !started { continue }
+        match (try line.find("=")) {
+            .Ok(eq) => {
+                let key_view: view str = line[0..eq]
+                let value_view: view str = line[eq + 1..line.len()]
+                let key = std.text.ascii_lower_str(key_view.to_owned().trim())
+                let value = strip_quotes(value_view.to_owned().trim())
+                if key.len() == 0 { continue }
+                let last = sections.len() - 1
+                let section = sections[last].clone()
+                section.values.push((key, value))
+                sections[last] = section
+            }
+            .Err(_) => ()
+        }
+    }
+    let out: Vec<(str, Vec<(str, str)>)> = []
+    for section in sections {
+        out.push((section.name.clone(), section.values.clone()))
+    }
+    out
+}
+
+priv fn section_get(values: Vec<(str, str)>, key: str) -> str {
+    for pair in values {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn profile_name_from_config(section: str) -> str {
+    let trimmed = section.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "default" { return "default" }
+    if lower.starts_with("profile ") {
+        let rest: view str = trimmed[8..trimmed.len()]
+        return rest.to_owned().trim()
+    }
+    ""
+}
+
+priv fn skip_config_section(section: str) -> bool {
+    let lower = std.text.ascii_lower_str(section.trim())
+    lower.starts_with("sso-session ") || lower.starts_with("services ")
+}
+
+priv fn find_profile(profiles: Vec<AwsProfile>, name: str) -> Option<u64> {
+    for i in 0..profiles.len() {
+        if profiles[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn upsert_profile(move profiles: Vec<AwsProfile>, move profile: AwsProfile) -> Vec<AwsProfile> {
+    if profile.name.len() == 0 { return profiles }
+    if find_profile(profiles, profile.name) is .Some(i) {
+        let existing = profiles[i].clone()
+        let aws_region = if profile.aws_region.len() > 0 { profile.aws_region.clone() } else { existing.aws_region.clone() }
+        profiles[i] = AwsProfile {
+            name: existing.name.clone()
+            aws_region
+            has_keys: existing.has_keys || profile.has_keys
+        }
+        return profiles
+    }
+    profiles.push(move profile)
+    profiles
+}
+
+priv fn sort_profiles(move profiles: Vec<AwsProfile>) -> Vec<AwsProfile> {
+    profiles.sort_by { a, b =>
+        if a.name == "default" && b.name != "default" {
+            .Less
+        } else if b.name == "default" && a.name != "default" {
+            .Greater
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+    profiles
+}
+
+/// Merge profiles from config and credentials text. SSO session blocks are ignored.
+pub fn profiles_from_text(config_text: str, credentials_text: str) -> Vec<AwsProfile> {
+    let profiles: Vec<AwsProfile> = []
+    for section in parse_ini(config_text) {
+        if skip_config_section(section.0) { continue }
+        let name = profile_name_from_config(section.0)
+        if name.len() == 0 { continue }
+        profiles = upsert_profile(move profiles, AwsProfile {
+            name
+            aws_region: section_get(section.1, "region")
+            has_keys: false
+        })
+    }
+    for section in parse_ini(credentials_text) {
+        let name = section.0.trim()
+        if name.len() == 0 { continue }
+        let access = section_get(section.1, "aws_access_key_id")
+        let secret = section_get(section.1, "aws_secret_access_key")
+        profiles = upsert_profile(move profiles, AwsProfile {
+            name
+            aws_region: section_get(section.1, "region")
+            has_keys: access.len() > 0 && secret.len() > 0
+        })
+    }
+    sort_profiles(move profiles)
+}
+
+pub fn load_profiles_from(config_path: str, credentials_path: str) -> Vec<AwsProfile> needs { std.sys.Fs } {
+    profiles_from_text(read_optional(config_path), read_optional(credentials_path))
+}
+
+pub fn load_saved_profiles() -> Vec<AwsProfile> needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    load_profiles_from(aws_config_path()?, aws_credentials_path()?)
+}
+
+pub fn preferred_profile(profiles: Vec<AwsProfile>) -> str {
+    for p in profiles {
+        if p.name == "default" { return "default" }
+    }
+    if profiles.len() == 0 { return "" }
+    profiles[0].name.clone()
+}
+
+pub fn profile_aws_region(profiles: Vec<AwsProfile>, name: str) -> str {
+    for p in profiles {
+        if p.name == name && p.aws_region.len() > 0 { return p.aws_region.clone() }
+    }
+    "us-east-1"
+}
+
+priv fn creds_from_section(values: Vec<(str, str)>, aws_region: str) -> Option<AwsCreds> {
+    let access = section_get(values, "aws_access_key_id")
+    let secret = section_get(values, "aws_secret_access_key")
+    if access.len() == 0 || secret.len() == 0 { return .None }
+    let token = section_get(values, "aws_session_token")
+    let section_aws_region = section_get(values, "region")
+    let use_aws_region = if aws_region.len() > 0 {
+        aws_region.clone()
+    } else if section_aws_region.len() > 0 {
+        section_aws_region
+    } else {
+        "us-east-1"
+    }
+    .Some(AwsCreds {
+        access_key: access
+        secret_key: secret
+        session_token: token
+        aws_region: use_aws_region
+    })
+}
+
+pub fn static_creds_from(credentials_text: str, profile: str, aws_region: str) -> Option<AwsCreds> {
+    for section in parse_ini(credentials_text) {
+        if section.0.trim() == profile {
+            return creds_from_section(section.1, aws_region)
+        }
+    }
+    .None
+}
+
+priv fn aws_region_from_config(config_text: str, profile: str) -> str {
+    for section in parse_ini(config_text) {
+        if skip_config_section(section.0) { continue }
+        if profile_name_from_config(section.0) == profile {
+            return section_get(section.1, "region")
+        }
+    }
+    ""
+}
+
+priv fn aws_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    std.sys.which("aws", .AllowScripts) ?? fail Fail.of("AWS CLI is not installed, and this profile has no saved keys")
+}
+
+priv fn export_creds(profile: str, aws_region: str) -> AwsCreds needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    if profile.len() == 0 || profile.starts_with("-") {
+        fail Fail.of("invalid AWS profile name")
+    }
+    let cmd = std.sys.command(aws_bin()?)
+    std.sys.arg(mut cmd, "configure")
+    std.sys.arg(mut cmd, "export-credentials")
+    std.sys.arg(mut cmd, "--profile")
+    std.sys.arg(mut cmd, profile)
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "process")
+    let extra: Vec<(str, str)> = []
+    extra.push(("AWS_REGION", aws_region.clone()))
+    extra.push(("AWS_DEFAULT_REGION", aws_region.clone()))
+    extra.push(("AWS_PAGER", ""))
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if pair.0 == "AWS_REGION" || pair.0 == "AWS_DEFAULT_REGION" || pair.0 == "AWS_PAGER" { continue }
+        env.push("${pair.0}=${pair.1}")
+    }
+    for add in extra {
+        env.push("${add.0}=${add.1}")
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, 20_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not run the AWS CLI")
+    }
+    if out.timed_out { fail Fail.of("AWS credential export timed out") }
+    if !succeeded(out.status) {
+        let detail = if out.stderr.trim().len() > 0 { out.stderr.trim() } else { "could not export credentials" }
+        fail Fail.of(detail)
+    }
+    parse_exported_creds(out.stdout, aws_region)?
+}
+
+pub fn parse_exported_creds(text: str, aws_region: str) -> AwsCreds fails { Fail } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let access = cursor.field("AccessKeyId").as_str() catch {
+        std.json.Bad { .. } => fail Fail.of("AWS CLI did not return an access key")
+    }
+    let secret = cursor.field("SecretAccessKey").as_str() catch {
+        std.json.Bad { .. } => fail Fail.of("AWS CLI did not return a secret key")
+    }
+    let token = cursor.opt_str("SessionToken") catch {
+        std.json.Bad { .. } => fail Fail.of("AWS CLI returned credentials that could not be read")
+    } ?? ""
+    if access.len() == 0 || secret.len() == 0 {
+        fail Fail.of("AWS CLI returned empty credentials")
+    }
+    AwsCreds { access_key: access, secret_key: secret, session_token: token, aws_region: aws_region.clone() }
+}
+
+/// Resolve a saved profile from static keys, then the AWS CLI.
+pub fn resolve_profile(name: str) -> AwsCreds needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let profile = name.trim()
+    if profile.len() == 0 { fail Fail.of("choose an AWS profile") }
+    let config_text = read_optional(aws_config_path()?)
+    let credentials_text = read_optional(aws_credentials_path()?)
+    let aws_region = {
+        let from_config = aws_region_from_config(config_text, profile)
+        if from_config.len() > 0 { from_config } else { "us-east-1" }
+    }
+    if static_creds_from(credentials_text, profile, aws_region) is .Some(creds) {
+        return creds
+    }
+    export_creds(profile, aws_region)?
+}

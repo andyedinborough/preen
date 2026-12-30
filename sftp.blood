@@ -1,0 +1,212 @@
+namespace preen
+
+pub struct SftpTarget {
+    pub host: str
+    pub port: u64 = 22
+    pub username: str
+    pub password: str = ""
+    pub identity: str = ""
+}
+
+priv fn tool(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    std.sys.which(name, .AllowScripts) ?? fail Fail.of("$name is not installed")
+}
+
+priv fn env_entries(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let (k, v) = pair
+        let skip = false
+        for add in extra {
+            if add.0 == k { skip = true }
+        }
+        if !skip { out.push("$k=$v") }
+    }
+    for add in extra {
+        out.push("${add.0}=${add.1}")
+    }
+    out
+}
+
+priv fn userhost(target: SftpTarget) -> str {
+    if target.username.len() > 0 {
+        "${target.username}@${target.host}"
+    } else {
+        target.host.clone()
+    }
+}
+
+priv fn run_sftp(target: SftpTarget, batch: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    run_sftp_for(target, batch, 60_000_000_000)?
+}
+
+priv fn run_sftp_for(target: SftpTarget, batch: str, timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let sftp = tool("sftp")?
+    let batch_path = write_work_file("sftp-batch", batch)?
+    let cmd = std.sys.command(sftp)
+    std.sys.arg(mut cmd, "-b")
+    std.sys.arg(mut cmd, batch_path)
+    std.sys.arg(mut cmd, "-P")
+    std.sys.arg(mut cmd, "${target.port}")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "StrictHostKeyChecking=accept-new")
+    if target.identity.len() > 0 {
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, target.identity.clone())
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "IdentitiesOnly=yes")
+    }
+    let extra: Vec<(str, str)> = []
+    let secret_path = ""
+    if target.password.len() == 0 {
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "BatchMode=yes")
+    } else {
+        secret_path = write_work_file("sftp-secret", target.password.clone())?
+        extra.push(("PREEN_ASKPASS_FILE", secret_path.clone()))
+        extra.push(("SSH_ASKPASS_REQUIRE", "force"))
+        extra.push(("DISPLAY", ":0"))
+    }
+    std.sys.arg(mut cmd, userhost(target))
+    let ran = if target.password.len() > 0 && std.sys.which("sshpass", .AllowScripts) is .Some(sshpass) {
+        let wrapped = std.sys.command(sshpass)
+        std.sys.arg(mut wrapped, "-e")
+        std.sys.arg(mut wrapped, sftp)
+        for a in cmd.args { std.sys.arg(mut wrapped, a.clone()) }
+        extra.push(("SSHPASS", target.password.clone()))
+        wrapped.env = .Some(env_entries(extra))
+        std.sys.timeout(mut wrapped, timeout_ns)
+        finish_sftp(wrapped)?
+    } else {
+        if target.password.len() > 0 {
+            extra.push(("SSH_ASKPASS", askpass_path()?))
+        }
+        cmd.env = .Some(env_entries(extra))
+        std.sys.timeout(mut cmd, timeout_ns)
+        finish_sftp(cmd)?
+    }
+    remove_work_file(batch_path)
+    if secret_path.len() > 0 { remove_work_file(secret_path) }
+    ran
+}
+
+priv fn finish_sftp(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Fail } {
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("SFTP failed to start")
+    }
+    if out.timed_out { fail Fail.of("SFTP timed out") }
+    if succeeded(out.status) { return out.stdout }
+    let detail = if out.stderr.trim().len() > 0 { out.stderr.trim() } else { out.stdout.trim() }
+    fail Fail.of("SFTP failed: $detail")
+}
+
+pub fn parse_pwd(text: str) -> str {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        let prefix = "Remote working directory: "
+        if trimmed.starts_with(prefix) {
+            let rest: view str = trimmed[prefix.len()..trimmed.len()]
+            return rest.to_owned()
+        }
+    }
+    "/"
+}
+
+pub fn parse_ls(text: str, cwd: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 { continue }
+        if trimmed.starts_with("sftp>") { continue }
+        if trimmed.starts_with("Changing to:") { continue }
+        if trimmed.starts_with("Remote working directory:") { continue }
+        let parts = split_ls(trimmed)
+        if parts.len() < 9 { continue }
+        let kind = parts[0]
+        if kind.len() == 0 { continue }
+        let name = join_name(parts, 8)
+        if name == "." || name == ".." { continue }
+        let dir = kind.byte(0) == 'd'
+        let size = std.num.parse_u64(parts[4]) ?? 0
+        let modified = "${parts[5]} ${parts[6]} ${parts[7]}"
+        out.push(Entry {
+            name: name.clone()
+            path: join_remote(cwd, name)
+            dir
+            size
+            modified
+        })
+    }
+    out
+}
+
+priv fn split_ls(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let cur = ""
+    let in_gap = true
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            if !in_gap && parts.len() < 8 {
+                parts.push(cur.clone())
+                cur = ""
+            } else if !in_gap && parts.len() >= 8 {
+                cur.push(" ")
+            }
+            in_gap = true
+        } else {
+            if !path_boundary(line, i) { continue }
+            let next = i + 1
+            while next < line.len() && !line.is_char_boundary(next) { next += 1 }
+            let ch: view str = line[i..next]
+            cur.push(ch.to_owned())
+            in_gap = false
+        }
+    }
+    if cur.len() > 0 { parts.push(cur) }
+    parts
+}
+
+priv fn path_boundary(line: str, i: u64) -> bool {
+    line.is_char_boundary(i)
+}
+
+priv fn join_name(parts: Vec<str>, start: u64) -> str {
+    let name = ""
+    for i in start..parts.len() {
+        if i > start { name.push(" ") }
+        name.push(parts[i].clone())
+    }
+    name
+}
+
+pub fn sftp_pwd(target: SftpTarget) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    parse_pwd(run_sftp(target, "pwd\n")?)
+}
+
+pub fn sftp_list(target: SftpTarget, path: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let cwd = if path.len() == 0 { sftp_pwd(target)? } else { path.clone() }
+    let batch = "cd ${sftp_quote(cwd)}\nls -la\n"
+    parse_ls(run_sftp(target, batch)?, cwd)
+}
+
+pub fn sftp_download(target: SftpTarget, remote: str, local: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let batch = "get ${sftp_quote(remote)} ${sftp_quote(local)}\n"
+    let _ = run_sftp_for(target, batch, 3_600_000_000_000)?
+}
+
+pub fn sftp_upload(target: SftpTarget, local: str, remote: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let batch = "put ${sftp_quote(local)} ${sftp_quote(remote)}\n"
+    let _ = run_sftp_for(target, batch, 3_600_000_000_000)?
+}
+
+pub fn sftp_mkdir(target: SftpTarget, remote: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let batch = "mkdir ${sftp_quote(remote)}\n"
+    let _ = run_sftp(target, batch)?
+}
+
+pub fn sftp_delete(target: SftpTarget, remote: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let verb = if dir { "rmdir" } else { "rm" }
+    let batch = "$verb ${sftp_quote(remote)}\n"
+    let _ = run_sftp(target, batch)?
+}

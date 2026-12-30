@@ -1,0 +1,231 @@
+namespace preen
+
+/// One queued upload or download. Secrets stay out of this record.
+@derive(std.Json, Eq, Show)
+pub struct Transfer {
+    pub id: str
+    pub name: str
+    pub direction: str
+    pub local: str
+    pub remote: str
+    pub dir: bool = false
+    pub size: u64 = 0
+    pub status: str = "waiting"
+    pub done: u64 = 0
+    pub total: u64 = 0
+    pub error: str = ""
+    pub connection_id: str = ""
+    pub connection_title: str = ""
+}
+
+/// The transfer queue. Newest items stay at the end.
+@derive(std.Json, Eq)
+pub struct Queue {
+    pub items: Vec<Transfer> = []
+}
+
+pub fn Transfer.waiting(move item: Transfer) -> Transfer {
+    let next = item
+    next.status = "waiting"
+    next.error = ""
+    next.done = 0
+    next
+}
+
+pub fn Transfer.active(t: Transfer) -> bool {
+    t.status == "waiting" || t.status == "running"
+}
+
+pub fn Transfer.finished(t: Transfer) -> bool {
+    t.status == "complete"
+}
+
+pub fn Transfer.resumable(t: Transfer) -> bool {
+    t.status == "stopped" || t.status == "failed"
+}
+
+pub fn Transfer.label(t: Transfer) -> str {
+    if t.status == "waiting" { return "Waiting" }
+    if t.status == "running" { return "Running" }
+    if t.status == "complete" { return "Complete" }
+    if t.status == "failed" { return "Failed" }
+    if t.status == "stopped" { return "Stopped" }
+    t.status.clone()
+}
+
+pub fn Transfer.progress_text(t: Transfer) -> str {
+    if t.total == 0 {
+        if t.status == "complete" { return "1/1" }
+        if t.status == "running" { return "…" }
+        return "—"
+    }
+    "${t.done}/${t.total}"
+}
+
+pub fn Queue.enqueue(mut q: Queue, move item: Transfer) {
+    q.items.push(move item)
+}
+
+pub fn Queue.find(q: Queue, id: str) -> Option<Transfer> {
+    for item in q.items {
+        if item.id == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn Queue.replace(mut q: Queue, move item: Transfer) {
+    let next: Vec<Transfer> = []
+    for old in q.items {
+        if old.id == item.id {
+            next.push(item.clone())
+        } else {
+            next.push(old.clone())
+        }
+    }
+    q.items = next
+}
+
+pub fn Queue.next_waiting(q: Queue, connection_id: str) -> Option<Transfer> {
+    for item in q.items {
+        if item.status == "waiting" && (connection_id.len() == 0 || item.connection_id == connection_id) {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+pub fn Queue.running(q: Queue) -> Option<Transfer> {
+    for item in q.items {
+        if item.status == "running" { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn Queue.mark(mut q: Queue, id: str, status: str, error: str) {
+    let .Some(found) = Queue.find(q, id) else { return }
+    let item = found
+    item.status = status.clone()
+    item.error = error.clone()
+    if status == "complete" {
+        if item.total == 0 { item.total = 1 }
+        item.done = item.total
+    }
+    Queue.replace(mut q, move item)
+}
+
+pub fn Queue.set_progress(mut q: Queue, id: str, done: u64, total: u64) {
+    let .Some(found) = Queue.find(q, id) else { return }
+    let item = found
+    item.done = done
+    item.total = total
+    Queue.replace(mut q, move item)
+}
+
+pub fn Queue.stop(mut q: Queue, id: str) {
+    let .Some(found) = Queue.find(q, id) else { return }
+    if found.status == "waiting" || found.status == "running" {
+        Queue.mark(mut q, id, "stopped", "")
+    }
+}
+
+pub fn Queue.stop_active(mut q: Queue) {
+    let ids: Vec<str> = []
+    for item in q.items {
+        if Transfer.active(item) { ids.push(item.id.clone()) }
+    }
+    for id in ids {
+        Queue.stop(mut q, id)
+    }
+}
+
+pub fn Queue.resume(mut q: Queue, id: str) {
+    let .Some(found) = Queue.find(q, id) else { return }
+    if Transfer.resumable(found) {
+        Queue.replace(mut q, Transfer.waiting(found))
+    }
+}
+
+pub fn Queue.resume_stopped(mut q: Queue) {
+    let ids: Vec<str> = []
+    for item in q.items {
+        if Transfer.resumable(item) { ids.push(item.id.clone()) }
+    }
+    for id in ids {
+        Queue.resume(mut q, id)
+    }
+}
+
+pub fn Queue.clear_completed(mut q: Queue) {
+    let kept: Vec<Transfer> = []
+    for item in q.items {
+        if !Transfer.finished(item) { kept.push(item.clone()) }
+    }
+    q.items = kept
+}
+
+pub fn Queue.interrupt_running(mut q: Queue) {
+    let ids: Vec<str> = []
+    for item in q.items {
+        if item.status == "running" { ids.push(item.id.clone()) }
+    }
+    for id in ids {
+        Queue.mark(mut q, id, "stopped", "Interrupted")
+    }
+}
+
+pub fn Queue.counts(q: Queue) -> (u64, u64, u64, u64) {
+    let waiting: u64 = 0
+    let running: u64 = 0
+    let complete: u64 = 0
+    let failed: u64 = 0
+    for item in q.items {
+        if item.status == "waiting" { waiting += 1 }
+        if item.status == "running" { running += 1 }
+        if item.status == "complete" { complete += 1 }
+        if item.status == "failed" { failed += 1 }
+    }
+    (waiting, running, complete, failed)
+}
+
+pub fn Queue.summary(q: Queue) -> str {
+    let (waiting, running, complete, failed) = Queue.counts(q)
+    if q.items.len() == 0 { return "No transfers" }
+    "$running running, $waiting waiting, $complete complete, $failed failed"
+}
+
+pub fn load_queue(path: str) -> Queue needs { std.sys.Fs } fails { Fail } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not read transfers")
+    }
+    if !present { return Queue {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not read transfers")
+        std.Malformed { .. } => fail Fail.of("transfers file is not valid UTF-8")
+    }
+    if text.trim().len() == 0 { return Queue {} }
+    let q: Queue = std.json.decode(text) catch {
+        std.json.Bad { .. } => fail Fail.of("transfers file is not valid JSON")
+    }
+    let restored = q
+    Queue.interrupt_running(mut restored)
+    restored
+}
+
+pub fn save_queue(path: str, q: Queue) -> () needs { std.sys.Fs } fails { Fail } {
+    let dir = std.path.parent(path) ?? fail Fail.of("transfers path has no parent")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not create transfers folder")
+    }
+    let text = std.json.encode(q)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write transfers")
+    }
+}
+
+pub fn persist_queue(q: Queue) -> () needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    save_queue(transfers_path()?, q)?
+}
+
+pub fn restore_queue() -> Queue needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    load_queue(transfers_path()?)?
+}

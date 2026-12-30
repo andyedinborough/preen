@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  macos:
+    name: Mac
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build --release -o preen
+
+      - name: Package
+        run: |
+          mkdir -p dist/Preen.app/Contents/MacOS
+          cp preen dist/Preen.app/Contents/MacOS/Preen
+          chmod +x dist/Preen.app/Contents/MacOS/Preen
+          cat > dist/Preen.app/Contents/Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Preen</string>
+            <key>CFBundleDisplayName</key>
+            <string>Preen</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.andyedinborough.preen</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleExecutable</key>
+            <string>Preen</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>15.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          ditto -c -k --keepParent dist/Preen.app dist/preen-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preen-macos-arm64
+          path: dist/preen-macos-arm64.zip
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM
+        shell: pwsh
+        run: |
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          $lld = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+          if (-not $clang -or -not $lld) {
+            choco install llvm -y --no-progress
+            echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:TEMP\blood-install.ps1"
+          pwsh -File "$env:TEMP\blood-install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          echo $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Test
+        shell: pwsh
+        run: blood test
+
+      - name: Build
+        shell: pwsh
+        run: blood build --release -o preen.exe
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path preen.exe -DestinationPath dist\preen-windows-x86_64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preen-windows-x86_64
+          path: dist/preen-windows-x86_64.zip
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/preen-macos-arm64/preen-macos-arm64.zip dist/preen-windows-x86_64/preen-windows-x86_64.zip --clobber

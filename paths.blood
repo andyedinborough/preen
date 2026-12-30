@@ -1,0 +1,132 @@
+namespace preen
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { Fail } {
+    if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0 { return home }
+    if std.sys.Env.var("USERPROFILE") is .Some(home) && home.len() > 0 { return home }
+    fail Fail.of("HOME is not set")
+}
+
+pub fn support_dir() -> str needs { std.sys.Env } fails { Fail } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("APPDATA") is .Some(appdata) && appdata.len() > 0 {
+            return std.path.join(appdata, "Preen")
+        }
+        return std.path.join(std.path.join(home_dir()?, "AppData"), "Roaming/Preen")
+    }
+    std.path.join(std.path.join(home_dir()?, "Library"), "Application Support/Preen")
+}
+
+pub fn history_path() -> str needs { std.sys.Env } fails { Fail } {
+    std.path.join(support_dir()?, "history.json")
+}
+
+pub fn transfers_path() -> str needs { std.sys.Env } fails { Fail } {
+    std.path.join(support_dir()?, "transfers.json")
+}
+
+pub fn work_dir() -> str needs { std.sys.Env } fails { Fail } {
+    std.path.join(support_dir()?, "tmp")
+}
+
+pub fn join_remote(base: str, name: str) -> str {
+    if name == "/" { return "/" }
+    if base.len() == 0 || base == "/" {
+        if name.starts_with("/") { name.clone() } else { "/$name" }
+    } else if base.ends_with("/") {
+        "$base$name"
+    } else {
+        "$base/$name"
+    }
+}
+
+pub fn parent_remote(path: str) -> str {
+    if path.len() == 0 || path == "/" { return "/" }
+    let trimmed = if path.ends_with("/") && path.len() > 1 {
+        let cut: view str = path[0..path.len() - 1]
+        cut.to_owned()
+    } else {
+        path.clone()
+    }
+    match (try std.text.rfind(trimmed, "/")) {
+        .Ok(last) => {
+            if last == 0 { "/" } else {
+                let head: view str = trimmed[0..last]
+                head.to_owned()
+            }
+        }
+        .Err(_) => "/"
+    }
+}
+
+/// Native file-icon spec for a remote name: `"folder"`, an extension, or empty for a generic file.
+pub fn file_icon_spec(name: str, dir: bool) -> str {
+    if dir { return "folder" }
+    let leaf = leaf_name(name)
+    match (try std.path.extension(leaf)) {
+        .Ok(ext) => {
+            let lower = std.text.ascii_lower_str(ext)
+            if lower == "folder" { "" } else { lower }
+        }
+        .Err(_) => ""
+    }
+}
+
+pub fn leaf_name(path: str) -> str {
+    if path.len() == 0 || path == "/" { return path.clone() }
+    let trimmed = if path.ends_with("/") && path.len() > 1 {
+        let cut: view str = path[0..path.len() - 1]
+        cut.to_owned()
+    } else {
+        path.clone()
+    }
+    match (try std.text.rfind(trimmed, "/")) {
+        .Ok(slash) => {
+            if slash + 1 >= trimmed.len() { trimmed.clone() } else {
+                let leaf: view str = trimmed[slash + 1..trimmed.len()]
+                leaf.to_owned()
+            }
+        }
+        .Err(_) => trimmed
+    }
+}
+
+pub fn s3_split(path: str) -> (str, str) {
+    let clean = if path.starts_with("/") {
+        let rest: view str = path[1..path.len()]
+        rest.to_owned()
+    } else {
+        path.clone()
+    }
+    if clean.len() == 0 { return ("", "") }
+    match (try clean.find("/")) {
+        .Ok(i) => {
+            let bucket: view str = clean[0..i]
+            let key: view str = clean[i + 1..clean.len()]
+            (bucket.to_owned(), key.to_owned())
+        }
+        .Err(_) => (clean, "")
+    }
+}
+
+pub fn sftp_quote(path: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '"' || b == '\\' { out.push("\\") }
+        let next = next_char(path, i)
+        let ch: view str = path[i..next]
+        out.push(ch.to_owned())
+        i = next
+    }
+    out.push("\"")
+    out
+}
+
+priv fn next_char(path: str, i: u64) -> u64 {
+    let next = i + 1
+    while next < path.len() && !path.is_char_boundary(next) {
+        next += 1
+    }
+    next
+}

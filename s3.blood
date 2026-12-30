@@ -1,0 +1,447 @@
+namespace preen
+
+pub struct S3Target {
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str = ""
+    pub aws_region: str = "us-east-1"
+    pub endpoint: str = ""
+}
+
+pub struct S3Op {
+    pub method: str
+    pub bucket: str
+    pub key: str
+    pub query: str
+}
+
+pub struct Signed {
+    pub url: str
+    pub host: str
+    pub amz_date: str
+    pub payload_hash: str
+    pub authorization: str
+    pub session_token: str = ""
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+priv fn sha256_text(text: str) -> str {
+    sha256_hex(std.bytes.of_str(text))
+}
+
+priv fn hmac(key: [u8], data: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
+}
+
+priv fn hmac_hex(key: [u8], data: str) -> str {
+    std.enc.hex_str(hmac(key, std.bytes.of_str(data)))
+}
+
+pub fn uri_encode(text: str, keep_slash: bool) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved || (keep_slash && b == '/') {
+            if !text.is_char_boundary(i) { continue }
+            let next = i + 1
+            while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+            let ch: view str = text[i..next]
+            out.push(ch.to_owned())
+        } else {
+            out.push("%")
+            out.push(hex_byte(b))
+        }
+    }
+    out
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4).to_u64()
+    let lo = (b & 15).to_u64()
+    let out = ""
+    let h: view str = digits[hi..hi + 1]
+    let l: view str = digits[lo..lo + 1]
+    out.push(h.to_owned())
+    out.push(l.to_owned())
+    out
+}
+
+pub fn amz_stamp(wall: std.time.Timestamp) -> (str, str) {
+    let iso = std.time.format_datetime_utc(std.time.utc(wall))
+    let date = ""
+    let d0: view str = iso[0..4]
+    let d1: view str = iso[5..7]
+    let d2: view str = iso[8..10]
+    date.push(d0.to_owned())
+    date.push(d1.to_owned())
+    date.push(d2.to_owned())
+    let time = ""
+    let t0: view str = iso[11..13]
+    let t1: view str = iso[14..16]
+    let t2: view str = iso[17..19]
+    time.push(t0.to_owned())
+    time.push(t1.to_owned())
+    time.push(t2.to_owned())
+    (date.clone(), "${date}T${time}Z")
+}
+
+priv fn signing_key(secret: str, date: str, aws_region: str) -> [u8; 32] {
+    let k_secret = "AWS4$secret"
+    let k_date = hmac(std.bytes.of_str(k_secret), std.bytes.of_str(date))
+    let k_region = hmac(k_date, std.bytes.of_str(aws_region))
+    let k_service = hmac(k_region, std.bytes.of_str("s3"))
+    hmac(k_service, std.bytes.of_str("aws4_request"))
+}
+
+pub fn s3_host(target: S3Target, bucket: str) -> (str, str, str) {
+    if target.endpoint.len() > 0 {
+        let base = target.endpoint.clone()
+        let url_base = if base.starts_with("http://") || base.starts_with("https://") {
+            base
+        } else {
+            "https://$base"
+        }
+        let host = http_host(url_base)
+        let path = if bucket.len() == 0 { "/" } else { "/$bucket" }
+        (url_base, host, path)
+    } else {
+        let aws_region = if target.aws_region.len() == 0 { "us-east-1" } else { target.aws_region.clone() }
+        if bucket.len() == 0 {
+            let host = "s3.$aws_region.amazonaws.com"
+            ("https://$host", host, "/")
+        } else {
+            let host = "$bucket.s3.$aws_region.amazonaws.com"
+            ("https://$host", host, "/")
+        }
+    }
+}
+
+priv fn http_host(url: str) -> str {
+    let rest = if url.starts_with("https://") {
+        let v: view str = url[8..url.len()]
+        v.to_owned()
+    } else if url.starts_with("http://") {
+        let v: view str = url[7..url.len()]
+        v.to_owned()
+    } else {
+        url.clone()
+    }
+    match (try rest.find("/")) {
+        .Ok(i) => {
+            let h: view str = rest[0..i]
+            h.to_owned()
+        }
+        .Err(_) => rest
+    }
+}
+
+pub fn sign_s3(target: S3Target, op: S3Op, payload: [u8], wall: std.time.Timestamp) -> Signed {
+    let method = op.method
+    let bucket = op.bucket
+    let key = op.key
+    let query = op.query
+    let (url_base, host, root) = s3_host(target, bucket)
+    let aws_region = if target.aws_region.len() == 0 { "us-east-1" } else { target.aws_region.clone() }
+    let (date, amz_date) = amz_stamp(wall)
+    let payload_hash = sha256_hex(payload)
+    let canon_key = if key.len() == 0 { "" } else { uri_encode(key, true) }
+    let canon_uri = if canon_key.len() == 0 {
+        root.clone()
+    } else if root.ends_with("/") {
+        "$root$canon_key"
+    } else {
+        "$root/$canon_key"
+    }
+    let canon_query = query.clone()
+    let token = target.session_token.clone()
+    let canon_headers = if token.len() == 0 {
+        "host:$host\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\n"
+    } else {
+        "host:$host\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\nx-amz-security-token:$token\n"
+    }
+    let signed_headers = if token.len() == 0 {
+        "host;x-amz-content-sha256;x-amz-date"
+    } else {
+        "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    }
+    let canon = "$method\n$canon_uri\n$canon_query\n$canon_headers\n$signed_headers\n$payload_hash"
+    let canon_hash = sha256_text(canon)
+    let scope = "$date/$aws_region/s3/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canon_hash"
+    let sig = hmac_hex(signing_key(target.secret_key, date, aws_region), string_to_sign)
+    let authorization = "AWS4-HMAC-SHA256 Credential=${target.access_key}/$scope, SignedHeaders=$signed_headers, Signature=$sig"
+    let url = if query.len() == 0 {
+        "$url_base$canon_uri"
+    } else {
+        "$url_base$canon_uri?$query"
+    }
+    Signed { url, host, amz_date, payload_hash, authorization, session_token: token }
+}
+
+priv fn curl_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    std.sys.which("curl", .AllowScripts) ?? fail Fail.of("curl is not installed")
+}
+
+priv fn curl_config_escape(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' || b == '"' { out.push("\\") }
+        let next = i + 1
+        while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+        let ch: view str = text[i..next]
+        out.push(ch.to_owned())
+        i = next
+    }
+    out
+}
+
+priv fn run_curl(method: str, signed: Signed, body_path: str, out_path: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    run_curl_for(method, signed, body_path, out_path, 60)?
+}
+
+priv fn run_curl_for(method: str, signed: Signed, body_path: str, out_path: str, max_secs: u64) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let cfg = ""
+    cfg.push("url = \"${curl_config_escape(signed.url)}\"\n")
+    cfg.push("request = \"$method\"\n")
+    cfg.push("header = \"Host: ${curl_config_escape(signed.host)}\"\n")
+    cfg.push("header = \"x-amz-date: ${signed.amz_date}\"\n")
+    cfg.push("header = \"x-amz-content-sha256: ${signed.payload_hash}\"\n")
+    cfg.push("header = \"Authorization: ${curl_config_escape(signed.authorization)}\"\n")
+    if signed.session_token.len() > 0 {
+        cfg.push("header = \"x-amz-security-token: ${curl_config_escape(signed.session_token)}\"\n")
+    }
+    cfg.push("output = \"${curl_config_escape(out_path)}\"\n")
+    cfg.push("write-out = \"%{http_code}\"\n")
+    cfg.push("silent\n")
+    cfg.push("show-error\n")
+    cfg.push("max-time = $max_secs\n")
+    if body_path.len() > 0 {
+        cfg.push("data-binary = \"@${curl_config_escape(body_path)}\"\n")
+    }
+    let cfg_path = write_work_file("curl", cfg)?
+    let cmd = std.sys.command(curl_bin()?)
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.timeout(mut cmd, (max_secs + 10) * 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("curl failed to start")
+    }
+    remove_work_file(cfg_path)
+    if out.timed_out { fail Fail.of("S3 request timed out") }
+    if !succeeded(out.status) {
+        let detail = if out.stderr.trim().len() > 0 { out.stderr.trim() } else { out.stdout.trim() }
+        fail Fail.of("S3 request failed: $detail")
+    }
+    let status = std.num.parse_u64(out.stdout.trim()) ?? 0
+    let body = std.sys.Fs.read_text(out_path) ?? ""
+    (status, body)
+}
+
+priv fn expect_ok(status: u64, move body: str) -> str fails { Fail } {
+    if status >= 200 && status < 300 { return body }
+    let snippet = if body.len() > 240 {
+        let v: view str = body[0..body.floor_char_boundary(240)]
+        v.to_owned()
+    } else {
+        body.clone()
+    }
+    fail Fail.of("S3 returned HTTP $status: $snippet")
+}
+
+priv fn local_name(token: xml.Token, buf: [u8]) -> str {
+    std.text.from_utf8_lossy(token.local(buf))
+}
+
+pub fn parse_buckets(xml_text: str) -> Vec<Entry> fails { Fail } {
+    let out: Vec<Entry> = []
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(xml_text))
+    scanner.finish()
+    let in_bucket = false
+    let take_name = false
+    loop {
+        let step = scanner.next() catch {
+            _ => fail Fail.of("S3 bucket list XML is not valid")
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let name = local_name(token, buf)
+                    if name == "Bucket" { in_bucket = true }
+                    if in_bucket && name == "Name" { take_name = true }
+                } else if token.kind is .Text && take_name {
+                    let value = xml.decode(token.content(buf)).trim()
+                    if value.len() > 0 {
+                        out.push(Entry { name: value.clone(), path: "/$value", dir: true, size: 0, modified: "" })
+                    }
+                    take_name = false
+                } else if token.kind is .EndTag {
+                    let name = local_name(token, buf)
+                    if name == "Name" { take_name = false }
+                    if name == "Bucket" { in_bucket = false }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails { Fail } {
+    let out: Vec<Entry> = []
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(xml_text))
+    scanner.finish()
+    let in_contents = false
+    let in_common = false
+    let take = ""
+    let key = ""
+    let size: u64 = 0
+    loop {
+        let step = scanner.next() catch {
+            _ => fail Fail.of("S3 object list XML is not valid")
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let name = local_name(token, buf)
+                    if name == "Contents" {
+                        in_contents = true
+                        key = ""
+                        size = 0
+                    }
+                    if name == "CommonPrefixes" { in_common = true }
+                    if in_contents && (name == "Key" || name == "Size") { take = name.clone() }
+                    if in_common && name == "Prefix" { take = "CommonPrefix" }
+                } else if token.kind is .Text && take.len() > 0 {
+                    let value = xml.decode(token.content(buf))
+                    if take == "Key" { key = value.clone() }
+                    if take == "Size" { size = std.num.parse_u64(value.trim()) ?? 0 }
+                    if take == "CommonPrefix" {
+                        let p = value.trim()
+                        if p != prefix {
+                            let trimmed = if p.ends_with("/") && p.len() > 0 {
+                                let v: view str = p[0..p.len() - 1]
+                                v.to_owned()
+                            } else {
+                                p.clone()
+                            }
+                            let leaf = leaf_name(trimmed)
+                            if leaf.len() > 0 {
+                                out.push(Entry { name: leaf, path: "/$bucket/$p", dir: true, size: 0, modified: "" })
+                            }
+                        }
+                    }
+                    take = ""
+                } else if token.kind is .EndTag {
+                    let name = local_name(token, buf)
+                    if name == "Key" || name == "Size" || name == "Prefix" { take = "" }
+                    if name == "Contents" {
+                        if key.len() > 0 && !key.ends_with("/") && key != prefix {
+                            out.push(Entry {
+                                name: leaf_name(key)
+                                path: "/$bucket/$key"
+                                dir: false
+                                size
+                                modified: ""
+                            })
+                        }
+                        in_contents = false
+                    }
+                    if name == "CommonPrefixes" { in_common = false }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn s3_list(target: S3Target, path: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, key) = s3_split(path)
+    let wall = std.sys.Clock.wall()
+    if bucket.len() == 0 {
+        let empty: [u8] = []
+        let signed = sign_s3(target, S3Op { method: "GET", bucket: "", key: "", query: "" }, empty, wall)
+        let out_path = write_work_file("list", "")?
+        let (status, body) = run_curl("GET", signed, "", out_path)?
+        remove_work_file(out_path)
+        return parse_buckets(expect_ok(status, body)?)?
+    }
+    let prefix = if key.len() == 0 {
+        ""
+    } else if key.ends_with("/") {
+        key.clone()
+    } else {
+        "$key/"
+    }
+    let query = if prefix.len() == 0 {
+        "delimiter=%2F&list-type=2"
+    } else {
+        "delimiter=%2F&list-type=2&prefix=${uri_encode(prefix, false)}"
+    }
+    let empty: [u8] = []
+    let signed = sign_s3(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query: query.clone() }, empty, wall)
+    let out_path = write_work_file("list", "")?
+    let (status, body) = run_curl("GET", signed, "", out_path)?
+    remove_work_file(out_path)
+    parse_list(expect_ok(status, body)?, bucket, prefix)?
+}
+
+pub fn s3_download(target: S3Target, remote: str, local: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, key) = s3_split(remote)
+    if bucket.len() == 0 || key.len() == 0 { fail Fail.of("choose a file to download") }
+    let empty: [u8] = []
+    let signed = sign_s3(target, S3Op { method: "GET", bucket, key, query: "" }, empty, std.sys.Clock.wall())
+    let (status, _) = run_curl_for("GET", signed, "", local, 3600)?
+    if status < 200 || status >= 300 { fail Fail.of("download failed with HTTP $status") }
+}
+
+pub fn s3_upload(target: S3Target, local: str, remote: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, key) = s3_split(remote)
+    if bucket.len() == 0 || key.len() == 0 { fail Fail.of("choose a destination key") }
+    let bytes = std.sys.Fs.read(local) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not read $local")
+    }
+    let signed = sign_s3(target, S3Op { method: "PUT", bucket, key, query: "" }, bytes, std.sys.Clock.wall())
+    let out_path = write_work_file("put", "")?
+    let (status, body) = run_curl_for("PUT", signed, local, out_path, 3600)?
+    remove_work_file(out_path)
+    let _ = expect_ok(status, body)?
+}
+
+pub fn s3_mkdir(target: S3Target, remote: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, key) = s3_split(remote)
+    if bucket.len() == 0 { fail Fail.of("open a bucket before creating a folder") }
+    let folder = if key.ends_with("/") { key.clone() } else { "$key/" }
+    let empty = std.path.join(ensure_work_dir()?, "empty")
+    std.sys.write_text(empty, "") catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write folder marker")
+    }
+    s3_upload(target, empty, "/$bucket/$folder")?
+}
+
+pub fn s3_delete(target: S3Target, remote: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, key) = s3_split(remote)
+    if bucket.len() == 0 || key.len() == 0 { fail Fail.of("choose an object to delete") }
+    let object = if dir && !key.ends_with("/") { "$key/" } else { key.clone() }
+    let empty: [u8] = []
+    let signed = sign_s3(target, S3Op { method: "DELETE", bucket, key: object, query: "" }, empty, std.sys.Clock.wall())
+    let out_path = write_work_file("delete", "")?
+    let (status, body) = run_curl("DELETE", signed, "", out_path)?
+    remove_work_file(out_path)
+    if status != 204 && (status < 200 || status >= 300) {
+        let _ = expect_ok(status, body)?
+    }
+}

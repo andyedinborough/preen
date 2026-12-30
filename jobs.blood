@@ -1,0 +1,324 @@
+namespace preen
+
+/// One worker payload. The job file holds session secrets and is deleted after it is read.
+@derive(std.Json, Eq)
+pub struct TransferJob {
+    pub id: str
+    pub direction: str
+    pub local: str
+    pub remote: str
+    pub dir: bool = false
+    pub connection: Connection
+    pub secret: str
+    pub session_token: str = ""
+    pub result_path: str
+    pub progress_path: str
+}
+
+@derive(std.Json, Eq)
+pub struct TransferResult {
+    pub ok: bool = false
+    pub message: str = ""
+    pub done: u64 = 0
+    pub total: u64 = 0
+}
+
+pub fn job_paths(id: str) -> (str, str, str) needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let dir = ensure_work_dir()?
+    (
+        std.path.join(dir, "job-$id.json"),
+        std.path.join(dir, "job-$id.result.json"),
+        std.path.join(dir, "job-$id.progress")
+    )
+}
+
+pub fn self_exe() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    if std.sys.Env.var("PREEN_EXE") is .Some(forced) && forced.len() > 0 {
+        return forced
+    }
+    if std.os.argv0_bytes() is .Some(raw) {
+        let path = raw.to_str() catch {
+            std.Malformed { .. } => fail Fail.of("could not find the Preen program")
+        }
+        let present = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if present { return path }
+    }
+    if std.os.target() is .Windows {
+        return std.sys.which("preen.exe", .AllowScripts) ?? std.sys.which("preen", .AllowScripts) ?? fail Fail.of("could not find the Preen program")
+    }
+    std.sys.which("preen", .AllowScripts) ?? fail Fail.of("could not find the Preen program")
+}
+
+pub fn write_job(job: TransferJob) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let (job_path, _, _) = job_paths(job.id)?
+    std.sys.write_text(job_path, std.json.encode(job)) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write the transfer job")
+    }
+    chmod_private(job_path)
+    job_path
+}
+
+pub fn start_job(job: TransferJob) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let job_path = write_job(job)?
+    let exe = self_exe()?
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "transfer")
+    std.sys.arg(mut cmd, job_path)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not start the transfer")
+    }
+    let pid = std.sys.IoChild.pid(child)
+    release_child(std.sys.IoChild.detach(move child))?
+    pid
+}
+
+priv fn release_child(move detached: Result<u32, std.sys.IoDetachError>) -> () needs { std.sys.Process } fails { Fail } {
+    match move detached {
+        .Ok(_) => (),
+        .Err(err) => abort_detach_error(move err)?
+    }
+}
+
+priv fn abort_detach_error(move err: std.sys.IoDetachError) -> () needs { std.sys.Process } fails { Fail } {
+    std.sys.IoChild.abort(move err.child)
+    fail Fail.of("could not start the transfer")
+}
+
+pub fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("tasklist")
+        std.sys.arg(mut cmd, "/FI")
+        std.sys.arg(mut cmd, "PID eq $pid")
+        std.sys.arg(mut cmd, "/NH")
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => return false
+        }
+        return out.stdout.contains("$pid")
+    }
+    let cmd = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, "-0")
+    std.sys.arg(mut cmd, "$pid")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    succeeded(out.status)
+}
+
+pub fn kill_pid(pid: u32) needs { std.sys.Process } {
+    if pid == 0 { return }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("taskkill")
+        std.sys.arg(mut cmd, "/PID")
+        std.sys.arg(mut cmd, "$pid")
+        std.sys.arg(mut cmd, "/T")
+        std.sys.arg(mut cmd, "/F")
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        return
+    }
+    let group = std.sys.command("/bin/kill")
+    std.sys.arg(mut group, "-TERM")
+    std.sys.arg(mut group, "-$pid")
+    match (try std.sys.Process.run_status(group)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    let one = std.sys.command("/bin/kill")
+    std.sys.arg(mut one, "-TERM")
+    std.sys.arg(mut one, "$pid")
+    match (try std.sys.Process.run_status(one)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+pub fn read_progress(path: str) -> (u64, u64) needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { return (0, 0) }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let parts = text.trim().split(" ")
+    if parts.len() < 2 { return (0, 0) }
+    (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+}
+
+pub fn read_result(path: str) -> Option<TransferResult> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let parsed: TransferResult = std.json.decode(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+pub fn cleanup_job(id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match (try job_paths(id)) {
+        .Ok(paths) => {
+            remove_work_file(paths.0)
+            remove_work_file(paths.1)
+            remove_work_file(paths.2)
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn write_progress(path: str, done: u64, total: u64) -> () needs { std.sys.Fs } fails { Fail } {
+    if path.len() == 0 { return }
+    std.sys.write_text(path, "$done $total") catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write transfer progress")
+    }
+}
+
+priv fn write_result(path: str, result: TransferResult) -> () needs { std.sys.Fs } fails { Fail } {
+    if path.len() == 0 { return }
+    std.sys.write_text(path, std.json.encode(result)) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write transfer result")
+    }
+}
+
+priv fn ensure_local_dir(path: str) -> () needs { std.sys.Fs } fails { Fail } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not create $path")
+    }
+}
+
+priv fn local_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .Dir
+}
+
+priv fn count_local_files(path: str) -> u64 needs { std.sys.Fs } fails { Fail } {
+    if !local_is_dir(path) { return 1 }
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not list $path")
+    }
+    let total: u64 = 0
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        let child = std.path.join(path, entry.name)
+        if entry.kind is .Dir {
+            total += count_local_files(child)?
+        } else if entry.kind is .File {
+            total += 1
+        }
+    }
+    total
+}
+
+priv fn count_remote_files(session: Session, path: str, dir: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if !dir { return 1 }
+    let entries = remote_list(session, path)?
+    let total: u64 = 0
+    for entry in entries {
+        if entry.dir {
+            total += count_remote_files(session, entry.path, true)?
+        } else {
+            total += 1
+        }
+    }
+    total
+}
+
+priv fn download_tree(session: Session, remote: str, local: str, dir: bool, progress_path: str, mut done: u64, total: u64) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if !dir {
+        let parent = std.path.parent(local) ?? ""
+        if parent.len() > 0 { ensure_local_dir(parent)? }
+        remote_download(session, remote, local)?
+        done += 1
+        write_progress(progress_path, done, total)?
+        return
+    }
+    ensure_local_dir(local)?
+    let entries = remote_list(session, remote)?
+    for entry in entries {
+        let dest = std.path.join(local, entry.name)
+        download_tree(session, entry.path, dest, entry.dir, progress_path, mut done, total)?
+    }
+}
+
+priv fn upload_tree(session: Session, local: str, remote: str, dir: bool, progress_path: str, mut done: u64, total: u64) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if !dir {
+        remote_upload(session, local, remote)?
+        done += 1
+        write_progress(progress_path, done, total)?
+        return
+    }
+    remote_mkdir(session, remote) catch {
+        Fail { .. } => {
+            let _ = remote_list(session, remote)?
+        }
+    }
+    let entries = std.sys.Fs.list(local) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not list $local")
+    }
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        if entry.kind is .Symlink || entry.kind is .Other { continue }
+        let child = std.path.join(local, entry.name)
+        let dest = join_remote(remote, entry.name)
+        upload_tree(session, child, dest, entry.kind is .Dir, progress_path, mut done, total)?
+    }
+}
+
+pub fn run_job(job: TransferJob) -> TransferResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let session = Session {
+        connection: job.connection.clone()
+        secret: job.secret.clone()
+        session_token: job.session_token.clone()
+    }
+    let counted = if job.direction == "download" {
+        try count_remote_files(session.clone(), job.remote.clone(), job.dir)
+    } else {
+        try count_local_files(job.local.clone())
+    }
+    let total = match counted {
+        .Ok(n) => if n == 0 { 1 } else { n },
+        .Err(e) => {
+            return TransferResult { ok: false, message: e.message, done: 0, total: 0 }
+        }
+    }
+    write_progress(job.progress_path, 0, total) catch {
+        Fail { .. } => return TransferResult { ok: false, message: "could not write transfer progress", done: 0, total }
+    }
+    let done: u64 = 0
+    let ran: Result<(), Fail> = if job.direction == "download" {
+        try download_tree(session, job.remote.clone(), job.local.clone(), job.dir, job.progress_path.clone(), mut done, total)
+    } else if job.direction == "upload" {
+        try upload_tree(session, job.local.clone(), job.remote.clone(), job.dir, job.progress_path.clone(), mut done, total)
+    } else {
+        .Err(Fail.of("unknown transfer direction"))
+    }
+    match ran {
+        .Ok(_) => TransferResult { ok: true, message: "Complete", done: total, total },
+        .Err(e) => TransferResult { ok: false, message: e.message, done, total }
+    }
+}
+
+pub fn run_transfer_cli(job_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(job_path) catch {
+        std.sys.IoError { .. } => return 1
+        std.Malformed { .. } => return 1
+    }
+    remove_work_file(job_path)
+    let job: TransferJob = std.json.decode(text) catch {
+        std.json.Bad { .. } => return 1
+    }
+    let result = run_job(job.clone())
+    let ok = result.ok
+    write_result(job.result_path, result) catch {
+        Fail { .. } => return 1
+    }
+    if ok { 0 } else { 1 }
+}

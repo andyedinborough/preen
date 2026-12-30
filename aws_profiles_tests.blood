@@ -1,0 +1,92 @@
+namespace preen
+
+test "INI parser reads sections, comments, and quoted values" {
+    let text = """
+        # shared config
+        [default]
+        region = us-east-1
+
+        [profile production]
+        region = "us-west-2"
+        sso_session = production
+
+        [sso-session production]
+        sso_region = us-east-1
+        """
+    let sections = parse_ini(text)
+    assert sections.len() == 3
+    assert sections[0].0 == "default"
+    assert sections[1].0 == "profile production"
+    assert sections[2].0 == "sso-session production"
+}
+
+test "saved profiles merge config and credentials and skip SSO sessions" {
+    let config = """
+        [default]
+        region = us-east-1
+
+        [profile production]
+        region = us-west-2
+        sso_session = production
+
+        [sso-session production]
+        sso_start_url = https://example.test/start
+        """
+    let credentials = """
+        [default]
+        aws_access_key_id = AKIAEXAMPLE
+        aws_secret_access_key = secret-example
+
+        [logs]
+        aws_access_key_id = AKIALOGS
+        aws_secret_access_key = logs-secret
+        region = eu-west-1
+        """
+    let profiles = profiles_from_text(config, credentials)
+    assert profiles.len() == 3
+    assert profiles[0].name == "default"
+    assert profiles[0].aws_region == "us-east-1"
+    assert profiles[0].has_keys
+    assert profiles[1].name == "logs"
+    assert profiles[1].aws_region == "eu-west-1"
+    assert profiles[1].has_keys
+    assert profiles[2].name == "production"
+    assert profiles[2].aws_region == "us-west-2"
+    assert !profiles[2].has_keys
+    assert preferred_profile(profiles) == "default"
+}
+
+test "static credentials include an optional session token" {
+    let credentials = """
+        [staging]
+        aws_access_key_id = AKIASTAGING
+        aws_secret_access_key = staging-secret
+        aws_session_token = staging-token
+        """
+    let creds = static_creds_from(credentials, "staging", "us-east-1")
+    let .Some(found) = creds else {
+        assert false
+        return
+    }
+    assert found.access_key == "AKIASTAGING"
+    assert found.secret_key == "staging-secret"
+    assert found.session_token == "staging-token"
+    assert found.aws_region == "us-east-1"
+}
+
+test "exported process credentials keep the session token" {
+    let json = """
+        {
+          "Version": 1,
+          "AccessKeyId": "ASIAEXAMPLE",
+          "SecretAccessKey": "exported-secret",
+          "SessionToken": "exported-token",
+          "Expiration": "2026-12-30T00:00:00Z"
+        }
+        """
+    let creds = parse_exported_creds(json, "eu-central-1")?
+    assert creds.access_key == "ASIAEXAMPLE"
+    assert creds.secret_key == "exported-secret"
+    assert creds.session_token == "exported-token"
+    assert creds.aws_region == "eu-central-1"
+}

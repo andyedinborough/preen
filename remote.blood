@@ -1,0 +1,73 @@
+namespace preen
+
+pub struct Session {
+    pub connection: Connection
+    pub secret: str
+    pub session_token: str = ""
+}
+
+pub fn session_sftp(c: Connection, secret: str) -> SftpTarget {
+    SftpTarget {
+        host: c.host.clone()
+        port: c.port
+        username: c.username.clone()
+        password: secret.clone()
+        identity: ""
+    }
+}
+
+pub fn session_s3(c: Connection, secret: str, session_token: str) -> S3Target {
+    S3Target {
+        access_key: c.username.clone()
+        secret_key: secret.clone()
+        session_token: session_token.clone()
+        aws_region: if c.aws_region.len() == 0 { "us-east-1" } else { c.aws_region.clone() }
+        endpoint: c.endpoint.clone()
+    }
+}
+
+pub fn remote_home(session: Session) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.path.len() > 0 { return session.connection.path.clone() }
+    if session.connection.protocol == "s3" { return "/" }
+    sftp_pwd(session_sftp(session.connection, session.secret))?
+}
+
+pub fn remote_list(session: Session, path: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.protocol == "s3" {
+        s3_list(session_s3(session.connection, session.secret, session.session_token), path)?
+    } else {
+        sftp_list(session_sftp(session.connection, session.secret), path)?
+    }
+}
+
+pub fn remote_download(session: Session, remote: str, local: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.protocol == "s3" {
+        s3_download(session_s3(session.connection, session.secret, session.session_token), remote, local)?
+    } else {
+        sftp_download(session_sftp(session.connection, session.secret), remote, local)?
+    }
+}
+
+pub fn remote_upload(session: Session, local: str, remote: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.protocol == "s3" {
+        s3_upload(session_s3(session.connection, session.secret, session.session_token), local, remote)?
+    } else {
+        sftp_upload(session_sftp(session.connection, session.secret), local, remote)?
+    }
+}
+
+pub fn remote_mkdir(session: Session, remote: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.protocol == "s3" {
+        s3_mkdir(session_s3(session.connection, session.secret, session.session_token), remote)?
+    } else {
+        sftp_mkdir(session_sftp(session.connection, session.secret), remote)?
+    }
+}
+
+pub fn remote_delete(session: Session, remote: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.protocol == "s3" {
+        s3_delete(session_s3(session.connection, session.secret, session.session_token), remote, dir)?
+    } else {
+        sftp_delete(session_sftp(session.connection, session.secret), remote, dir)?
+    }
+}

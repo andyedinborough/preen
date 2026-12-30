@@ -1,0 +1,103 @@
+namespace preen
+
+test "empty payload hash matches the SigV4 constant" {
+    let empty: [u8] = []
+    assert std.enc.hex_str(std.crypto.sha256(empty)) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "URI encoding keeps unreserved characters and slashes when asked" {
+    assert uri_encode("logs/app.txt", true) == "logs/app.txt"
+    assert uri_encode("logs/app.txt", false) == "logs%2Fapp.txt"
+    assert uri_encode("a b", false) == "a%20b"
+}
+
+test "amz stamp uses compact UTC date and time" {
+    let wall = std.time.Timestamp { ns: 1_369_353_600_000_000_000 }
+    let (date, stamp) = amz_stamp(wall)
+    assert date == "20130524"
+    assert stamp == "20130524T000000Z"
+}
+
+test "sign_s3 produces a SigV4 authorization header" {
+    let target = S3Target {
+        access_key: "AKIAIOSFODNN7EXAMPLE"
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        aws_region: "us-east-1"
+    }
+    let empty: [u8] = []
+    let wall = std.time.Timestamp { ns: 1_369_353_600_000_000_000 }
+    let signed = sign_s3(target, S3Op { method: "GET", bucket: "examplebucket", key: "test.txt", query: "" }, empty, wall)
+    assert signed.payload_hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert signed.host == "examplebucket.s3.us-east-1.amazonaws.com"
+    assert signed.url == "https://examplebucket.s3.us-east-1.amazonaws.com/test.txt"
+    assert signed.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request")
+    assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date")
+    assert signed.authorization.contains("Signature=2e46714501b0d9bc603dc14b792d5c58689e101d7de843b268d12fa638eb4bda")
+    assert signed.session_token.len() == 0
+}
+
+test "sign_s3 includes a session token in the signed headers" {
+    let target = S3Target {
+        access_key: "AKIAIOSFODNN7EXAMPLE"
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        session_token: "session-token-example"
+        aws_region: "us-east-1"
+    }
+    let empty: [u8] = []
+    let wall = std.time.Timestamp { ns: 1_369_353_600_000_000_000 }
+    let signed = sign_s3(target, S3Op { method: "GET", bucket: "examplebucket", key: "test.txt", query: "" }, empty, wall)
+    assert signed.session_token == "session-token-example"
+    assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+    assert !signed.authorization.contains("Signature=2e46714501b0d9bc603dc14b792d5c58689e101d7de843b268d12fa638eb4bda")
+}
+
+test "parse_buckets reads bucket names" {
+    let xml_text = """
+        <ListAllMyBucketsResult>
+          <Buckets>
+            <Bucket><Name>logs</Name></Bucket>
+            <Bucket><Name>photos</Name></Bucket>
+          </Buckets>
+        </ListAllMyBucketsResult>
+        """
+    let entries = parse_buckets(xml_text)?
+    assert entries.len() == 2
+    assert entries[0].name == "logs" && entries[0].path == "/logs"
+    assert entries[1].name == "photos"
+}
+
+test "parse_list reads folders and objects under a prefix" {
+    let xml_text = """
+        <ListBucketResult>
+          <Prefix>photos/</Prefix>
+          <CommonPrefixes><Prefix>photos/2026/</Prefix></CommonPrefixes>
+          <Contents>
+            <Key>photos/cover.jpg</Key>
+            <Size>2048</Size>
+          </Contents>
+        </ListBucketResult>
+        """
+    let entries = parse_list(xml_text, "media", "photos/")?
+    assert entries.len() == 2
+    assert entries[0].name == "2026" && entries[0].dir
+    assert entries[0].path == "/media/photos/2026/"
+    assert entries[1].name == "cover.jpg" && !entries[1].dir
+    assert entries[1].size == 2048
+}
+
+test "parse_list keeps the first character of keys at the bucket root" {
+    let xml_text = """
+        <ListBucketResult>
+          <Prefix></Prefix>
+          <CommonPrefixes><Prefix>2026/</Prefix></CommonPrefixes>
+          <Contents>
+            <Key>readme.txt</Key>
+            <Size>12</Size>
+          </Contents>
+        </ListBucketResult>
+        """
+    let entries = parse_list(xml_text, "logs", "")?
+    assert entries.len() == 2
+    assert entries[0].name == "2026" && entries[0].dir
+    assert entries[1].name == "readme.txt" && !entries[1].dir
+}

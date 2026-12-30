@@ -1,0 +1,38 @@
+namespace preen
+
+pub fn load_history(path: str) -> History needs { std.sys.Fs } fails { Fail } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not read history")
+    }
+    if !present { return History {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not read history")
+        std.Malformed { .. } => fail Fail.of("history file is not valid UTF-8")
+    }
+    if text.trim().len() == 0 { return History {} }
+    let h: History = std.json.decode(text) catch {
+        std.json.Bad { .. } => fail Fail.of("history file is not valid JSON")
+    }
+    let sorted = h
+    History.sort_recent(mut sorted)
+    sorted
+}
+
+pub fn save_history(path: str, h: History) -> () needs { std.sys.Fs } fails { Fail } {
+    let dir = std.path.parent(path) ?? fail Fail.of("history path has no parent")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not create history folder")
+    }
+    let text = std.json.encode(h)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write history")
+    }
+}
+
+pub fn persist_history(h: History) -> () needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    save_history(history_path()?, h)?
+}
+
+pub fn restore_history() -> History needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    load_history(history_path()?)?
+}

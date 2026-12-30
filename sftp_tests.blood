@@ -1,0 +1,23 @@
+namespace preen
+
+test "parse_ls reads directories, files, and names with spaces" {
+    let text = """
+        drwxr-xr-x    5 andy     staff        160 Dec 30 12:05 .
+        drwxr-xr-x    8 andy     staff        256 Dec 30 12:01 ..
+        drwxr-xr-x    2 andy     staff         64 Dec 30 12:05 docs
+        -rw-r--r--    1 andy     staff        252 Dec 30 12:05 main.blood
+        -rw-r--r--    1 andy     staff         12 Dec 30 12:05 my file.txt
+        """
+    let entries = parse_ls(text, "/home/andy")
+    assert entries.len() == 3
+    assert entries[0].name == "docs" && entries[0].dir
+    assert entries[0].path == "/home/andy/docs"
+    assert entries[1].name == "main.blood" && !entries[1].dir
+    assert entries[1].size == 252
+    assert entries[2].name == "my file.txt"
+}
+
+test "parse_pwd reads the remote working directory" {
+    assert parse_pwd("Remote working directory: /Users/andy\n") == "/Users/andy"
+    assert parse_pwd("sftp> pwd\n") == "/"
+}

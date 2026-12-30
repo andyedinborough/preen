@@ -1,0 +1,71 @@
+namespace preen
+
+fn sample(move id: str, used: i64) -> Connection {
+    Connection {
+        nickname: id.clone()
+        id
+        protocol: "sftp"
+        host: "example.test"
+        username: "andy"
+        last_used_ns: used
+    }
+}
+
+test "remember keeps one list and moves the latest connection first" {
+    let h = History {}
+    History.remember(mut h, sample("a", 10))
+    History.remember(mut h, sample("b", 20))
+    History.remember(mut h, sample("a", 30))
+    assert h.connections.len() == 2
+    assert h.connections[0].id == "a"
+    assert h.connections[0].last_used_ns == 30
+    assert h.connections[1].id == "b"
+}
+
+test "forget removes only the named connection" {
+    let h = History {}
+    History.remember(mut h, sample("a", 10))
+    History.remember(mut h, sample("b", 20))
+    History.forget(mut h, "a")
+    assert h.connections.len() == 1
+    assert h.connections[0].id == "b"
+}
+
+test "filter matches nickname, host, and protocol" {
+    let h = History {}
+    History.remember(mut h, sample("alpha", 10))
+    let s3 = Connection {
+        id: "s3"
+        protocol: "s3"
+        nickname: "logs"
+        aws_region: "us-east-1"
+        last_used_ns: 20
+    }
+    History.remember(mut h, move s3)
+    assert History.filtered(h, "ALP").len() == 1
+    assert History.filtered(h, "us-east").len() == 1
+    let profiled = Connection {
+        id: "s3-profile"
+        protocol: "s3"
+        aws_profile: "production"
+        aws_region: "us-west-2"
+        last_used_ns: 30
+    }
+    History.remember(mut h, move profiled)
+    assert History.filtered(h, "production").len() == 1
+    assert Connection.subtitle(History.find(h, "s3-profile") ?? Connection { id: "", protocol: "s3" }).contains("production")
+    assert History.filtered(h, "sftp").len() == 1
+    assert History.filtered(h, "").len() == 3
+}
+
+test "history round-trips through a JSON file" {
+    provide { std.sys.MemFs } {
+        let h = History {}
+        History.remember(mut h, sample("a", 10))
+        save_history("/preen/history.json", h)?
+        let loaded = load_history("/preen/history.json")?
+        assert loaded.connections.len() == 1
+        assert loaded.connections[0].id == "a"
+        assert loaded.connections[0].host == "example.test"
+    }
+}

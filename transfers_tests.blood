@@ -1,0 +1,69 @@
+namespace preen
+
+fn sample_transfer(move id: str, status: str) -> Transfer {
+    Transfer {
+        id
+        name: "notes.txt"
+        direction: "download"
+        local: "/tmp/notes.txt"
+        remote: "/docs/notes.txt"
+        status: status.clone()
+        connection_id: "sftp://andy@example.test:22"
+        connection_title: "lab"
+    }
+}
+
+test "queue keeps waiting items in order and starts the first match" {
+    let q = Queue {}
+    Queue.enqueue(mut q, sample_transfer("a", "waiting"))
+    Queue.enqueue(mut q, sample_transfer("b", "waiting"))
+    let next = Queue.next_waiting(q, "sftp://andy@example.test:22") ?? sample_transfer("missing", "waiting")
+    assert next.id == "a"
+    Queue.mark(mut q, "a", "running", "")
+    assert (Queue.running(q) ?? sample_transfer("missing", "waiting")).id == "a"
+    assert (Queue.next_waiting(q, "sftp://andy@example.test:22") ?? sample_transfer("missing", "waiting")).id == "b"
+}
+
+test "stop, resume, and clear completed keep the rest of the queue" {
+    let q = Queue {}
+    Queue.enqueue(mut q, sample_transfer("a", "waiting"))
+    Queue.enqueue(mut q, sample_transfer("b", "complete"))
+    Queue.enqueue(mut q, sample_transfer("c", "failed"))
+    Queue.stop(mut q, "a")
+    assert (Queue.find(q, "a") ?? sample_transfer("missing", "waiting")).status == "stopped"
+    Queue.resume(mut q, "a")
+    assert (Queue.find(q, "a") ?? sample_transfer("missing", "stopped")).status == "waiting"
+    Queue.resume(mut q, "c")
+    assert (Queue.find(q, "c") ?? sample_transfer("missing", "failed")).status == "waiting"
+    Queue.clear_completed(mut q)
+    assert q.items.len() == 2
+    assert q.items[0].id == "a"
+    assert q.items[1].id == "c"
+}
+
+test "restore marks a running transfer as stopped" {
+    provide { std.sys.MemFs } {
+        let q = Queue {}
+        Queue.enqueue(mut q, sample_transfer("a", "running"))
+        Queue.enqueue(mut q, sample_transfer("b", "waiting"))
+        save_queue("/preen/transfers.json", q)?
+        let loaded = load_queue("/preen/transfers.json")?
+        assert loaded.items.len() == 2
+        assert loaded.items[0].status == "stopped"
+        assert loaded.items[0].error == "Interrupted"
+        assert loaded.items[1].status == "waiting"
+        let text = std.sys.Fs.read_text("/preen/transfers.json")?
+        assert !text.contains("secret")
+        assert !text.contains("password")
+    }
+}
+
+test "queue summary counts waiting and running items" {
+    let q = Queue {}
+    Queue.enqueue(mut q, sample_transfer("a", "waiting"))
+    Queue.enqueue(mut q, sample_transfer("b", "running"))
+    Queue.enqueue(mut q, sample_transfer("c", "complete"))
+    assert Queue.summary(q).contains("1 running")
+    assert Queue.summary(q).contains("1 waiting")
+    assert Transfer.label(sample_transfer("a", "stopped")) == "Stopped"
+}

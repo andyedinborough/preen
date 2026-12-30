@@ -1,0 +1,73 @@
+namespace preen
+
+pub fn ensure_work_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let dir = work_dir()?
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not create work folder")
+    }
+    dir
+}
+
+pub fn write_work_file(name: str, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let dir = ensure_work_dir()?
+    let path = std.path.join(dir, "$name-${std.sys.Clock.now()}")
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write work file")
+    }
+    path
+}
+
+pub fn remove_work_file(path: str) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn askpass_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let dir = ensure_work_dir()?
+    if std.os.target() is .Windows {
+        let path = std.path.join(dir, "askpass.cmd")
+        let script = "@echo off\r\nif exist \"%PREEN_ASKPASS_FILE%\" type \"%PREEN_ASKPASS_FILE%\"\r\n"
+        std.sys.write_text(path, script) catch {
+            std.sys.IoError { .. } => fail Fail.of("could not write the askpass helper")
+        }
+        return path
+    }
+    let path = std.path.join(dir, "askpass")
+    let script = "#!/bin/sh\nif [ -n \"$$PREEN_ASKPASS_FILE\" ] && [ -f \"$$PREEN_ASKPASS_FILE\" ]; then\n  cat \"$$PREEN_ASKPASS_FILE\"\nfi\n"
+    std.sys.write_text(path, script) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write the askpass helper")
+    }
+    chmod_exec(path)?
+    path
+}
+
+pub fn succeeded(status: std.sys.Exit) -> bool {
+    status is .Code { code: 0 }
+}
+
+pub fn chmod_private(path: str) needs { std.sys.Process } {
+    if path.len() == 0 { return }
+    if std.os.target() is .Windows { return }
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "600")
+    std.sys.arg(mut cmd, path)
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn chmod_exec(path: str) -> () needs { std.sys.Process } fails { Fail } {
+    if std.os.target() is .Windows { return }
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "700")
+    std.sys.arg(mut chmod, path)
+    let out = std.sys.Process.run_status(chmod) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not mark askpass executable")
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail Fail.of("could not mark askpass executable")
+    }
+}

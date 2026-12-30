@@ -1,0 +1,39 @@
+namespace preen
+
+test "remote paths join and walk up" {
+    assert join_remote("/", "var") == "/var"
+    assert join_remote("/var", "log") == "/var/log"
+    assert parent_remote("/var/log") == "/var"
+    assert parent_remote("/var") == "/"
+    assert parent_remote("/") == "/"
+    assert leaf_name("/var/log/syslog") == "syslog"
+    assert leaf_name("readme.txt") == "readme.txt"
+    assert leaf_name("2026") == "2026"
+    assert leaf_name("2026/") == "2026"
+}
+
+test "file icon specs follow folder and extension" {
+    assert file_icon_spec("docs", true) == "folder"
+    assert file_icon_spec("readme.txt", false) == "txt"
+    assert file_icon_spec("photo.PNG", false) == "png"
+    assert file_icon_spec("archive.tar.gz", false) == "gz"
+    assert file_icon_spec("/var/log/syslog", false) == ""
+    assert file_icon_spec("Makefile", false) == ""
+    assert file_icon_spec(".gitignore", false) == ""
+    assert file_icon_spec("folder", false) == ""
+    assert file_icon_spec("notes.folder", false) == ""
+}
+
+test "S3 paths split into bucket and key" {
+    let (root_bucket, root_key) = s3_split("/")
+    assert root_bucket == "" && root_key == ""
+    let (bucket, empty) = s3_split("/logs")
+    assert bucket == "logs" && empty == ""
+    let (b2, key) = s3_split("/logs/2026/app.txt")
+    assert b2 == "logs" && key == "2026/app.txt"
+}
+
+test "SFTP quoting escapes quotes and backslashes" {
+    assert sftp_quote("/tmp/a b") == "\"/tmp/a b\""
+    assert sftp_quote("/tmp/a\"b") == "\"/tmp/a\\\"b\""
+}

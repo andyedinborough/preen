@@ -1,0 +1,144 @@
+namespace preen
+
+/// One remote file or folder shown in the browser.
+@derive(std.Json, Eq, Show)
+pub struct Entry {
+    pub name: str
+    pub path: str
+    pub dir: bool
+    pub size: u64 = 0
+    pub modified: str = ""
+}
+
+/// A saved connection. Secrets stay in the keychain, keyed by `id`.
+@derive(std.Json, Eq, Show)
+pub struct Connection {
+    pub id: str
+    pub protocol: str
+    pub nickname: str = ""
+    pub host: str = ""
+    pub port: u64 = 22
+    pub username: str = ""
+    pub path: str = ""
+    pub aws_region: str = ""
+    pub aws_profile: str = ""
+    pub endpoint: str = ""
+    pub bucket: str = ""
+    pub last_used_ns: i64 = 0
+}
+
+/// The single connection list. Newest use is first.
+@derive(std.Json, Eq)
+pub struct History {
+    pub connections: Vec<Connection> = []
+}
+
+@derive(Eq, Show)
+pub struct Fail {
+    pub message: str
+}
+
+pub fn Fail.of(move message: str) -> Fail {
+    Fail { message }
+}
+
+pub fn Connection.title(c: Connection) -> str {
+    if c.nickname.len() > 0 { c.nickname.clone() } else { Connection.subtitle(c) }
+}
+
+pub fn Connection.subtitle(c: Connection) -> str {
+    if c.protocol == "s3" {
+        if c.aws_profile.len() > 0 {
+            if c.aws_region.len() > 0 {
+                "s3 profile ${c.aws_profile} ${c.aws_region}"
+            } else {
+                "s3 profile ${c.aws_profile}"
+            }
+        } else if c.endpoint.len() > 0 {
+            "s3 ${c.endpoint}"
+        } else if c.aws_region.len() > 0 {
+            "s3 ${c.aws_region}"
+        } else {
+            "s3"
+        }
+    } else {
+        let user = if c.username.len() > 0 { "${c.username}@" } else { "" }
+        if c.port == 22 { "sftp $user${c.host}" } else { "sftp $user${c.host}:${c.port}" }
+    }
+}
+
+pub fn Connection.sftp_id(host: str, port: u64, username: str) -> str {
+    "sftp://$username@$host:$port"
+}
+
+pub fn Connection.s3_id(access_key: str, aws_region: str, endpoint: str) -> str {
+    if endpoint.len() > 0 {
+        "s3://$access_key@$endpoint"
+    } else {
+        "s3://$access_key@$aws_region"
+    }
+}
+
+pub fn Connection.s3_profile_id(profile: str, aws_region: str, endpoint: str) -> str {
+    if endpoint.len() > 0 {
+        "s3://profile:$profile@$endpoint"
+    } else {
+        "s3://profile:$profile@$aws_region"
+    }
+}
+
+pub fn History.remember(mut h: History, move c: Connection) {
+    let id = c.id.clone()
+    let kept: Vec<Connection> = []
+    for old in h.connections {
+        if old.id != id { kept.push(old.clone()) }
+    }
+    h.connections = kept
+    h.connections.push(move c)
+    History.sort_recent(mut h)
+}
+
+pub fn History.forget(mut h: History, id: str) {
+    let kept: Vec<Connection> = []
+    for old in h.connections {
+        if old.id != id { kept.push(old.clone()) }
+    }
+    h.connections = kept
+}
+
+pub fn History.sort_recent(mut h: History) {
+    h.connections.sort_by { a, b =>
+        if a.last_used_ns > b.last_used_ns {
+            .Less
+        } else if a.last_used_ns < b.last_used_ns {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+pub fn History.matches(c: Connection, query: str) -> bool {
+    if query.len() == 0 { return true }
+    let q = std.text.ascii_lower_str(query)
+    let title = std.text.ascii_lower_str(Connection.title(c))
+    let sub = std.text.ascii_lower_str(Connection.subtitle(c))
+    let path = std.text.ascii_lower_str(c.path)
+    let profile = std.text.ascii_lower_str(c.aws_profile)
+    title.contains(q) || sub.contains(q) || path.contains(q) || c.protocol.contains(q) || profile.contains(q)
+}
+
+pub fn History.filtered(h: History, query: str) -> Vec<Connection> {
+    let out: Vec<Connection> = []
+    for c in h.connections {
+        if History.matches(c, query) { out.push(c.clone()) }
+    }
+    out
+}
+
+pub fn History.find(h: History, id: str) -> Option<Connection> {
+    for c in h.connections {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}

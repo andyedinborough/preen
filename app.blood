@@ -1,0 +1,1034 @@
+namespace preen
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Home
+    Connect
+    Browse
+    Transfers
+}
+
+@derive(Eq)
+pub enum Msg {
+    Query(str)
+    FileQuery(str)
+    OpenConnect
+    Protocol(u64)
+    Back
+    Nickname(str)
+    Host(str)
+    Port(str)
+    Username(str)
+    Password(str)
+    Path(str)
+    AccessKey(str)
+    SecretKey(str)
+    AwsRegion(str)
+    Endpoint(str)
+    Folder(str)
+    ToggleProfiles
+    PickProfile(u64)
+    UseManualKeys
+    RefreshProfiles
+    Connect
+    Reconnect(str)
+    Forget(str)
+    Open(str)
+    Select(str)
+    Up
+    Refresh
+    Download
+    Upload
+    Mkdir
+    Delete
+    Disconnect
+    ShowTransfers
+    SelectTransfer(str)
+    StopTransfer
+    ResumeTransfer
+    ClearTransfers
+    Pump
+}
+
+pub struct App {
+    pub screen: Screen = .Home
+    pub history: History = History {}
+    pub query: str = ""
+    pub file_query: str = ""
+    pub status: str = "Ready"
+    pub error: str = ""
+    pub protocol: u64 = 0
+    pub nickname: str = ""
+    pub host: str = ""
+    pub port: str = "22"
+    pub username: str = ""
+    pub password: str = ""
+    pub path: str = ""
+    pub access_key: str = ""
+    pub secret_key: str = ""
+    pub aws_region: str = "us-east-1"
+    pub aws_profile: str = ""
+    pub endpoint: str = ""
+    pub folder: str = ""
+    pub profiles: Vec<AwsProfile> = []
+    pub profile_open: bool = false
+    pub session: Option<Session> = .None
+    pub cwd: str = "/"
+    pub entries: Vec<Entry> = []
+    pub selected: str = ""
+    pub queue: Queue = Queue {}
+    pub transfer_selected: str = ""
+    pub worker_pid: u32 = 0
+    pub worker_id: str = ""
+    pub next_transfer: u64 = 1
+    pub pump_armed: bool = false
+}
+
+pub fn App.fresh() -> App needs { std.sys.Env, std.sys.Fs } {
+    let history = restore_history() ?? History {}
+    let profiles = load_saved_profiles() ?? []
+    let aws_profile = preferred_profile(profiles)
+    let aws_region = if aws_profile.len() == 0 { "us-east-1" } else { profile_aws_region(profiles, aws_profile) }
+    let queue = restore_queue() ?? Queue {}
+    let next_transfer = next_transfer_id(queue.clone())
+    App { history, profiles, aws_profile, aws_region, queue, next_transfer, status: "Ready" }
+}
+
+priv fn next_transfer_id(q: Queue) -> u64 {
+    let next: u64 = 1
+    for item in q.items {
+        if item.id.starts_with("t") && item.id.len() > 1 {
+            let digits: view str = item.id[1..item.id.len()]
+            let n = std.num.parse_u64(digits.to_owned()) ?? 0
+            if n >= next { next = n + 1 }
+        }
+    }
+    next
+}
+
+priv fn App.fail(mut app: App, move message: str) {
+    app.error = message
+    app.status = "Failed"
+}
+
+priv fn App.ok(mut app: App, move message: str) {
+    app.error = ""
+    app.status = message
+}
+
+priv fn App.reload(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(session) = app.session.clone() else {
+        App.fail(mut app, "not connected")
+        return
+    }
+    match (try remote_list(session, app.cwd)) {
+        .Ok(entries) => {
+            app.entries = entries
+            App.ok(mut app, "${app.entries.len()} items")
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn remember_history(mut app: App, move c: Connection) needs { std.sys.Env, std.sys.Fs } {
+    History.remember(mut app.history, c)
+    persist_history(app.history) catch {
+        e => App.fail(mut app, e.message)
+    }
+}
+
+priv fn remember_secret(mut app: App, id: str, secret: str) needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs } {
+    save_secret(id, secret) catch {
+        e => App.fail(mut app, e.message)
+    }
+}
+
+priv fn open_session(mut app: App, move session: Session) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match (try remote_home(session)) {
+        .Ok(home) => {
+            app.cwd = home
+            app.session = .Some(session)
+            app.screen = .Browse
+            app.selected = ""
+            app.file_query = ""
+            App.reload(mut app)
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn connect_sftp(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } {
+    if app.host.trim().len() == 0 {
+        App.fail(mut app, "server is required")
+        return
+    }
+    let port = std.num.parse_u64(app.port.trim()) ?? 22
+    let id = Connection.sftp_id(app.host.trim(), port, app.username.trim())
+    let c = Connection {
+        id: id.clone()
+        protocol: "sftp"
+        nickname: app.nickname.trim()
+        host: app.host.trim()
+        port
+        username: app.username.trim()
+        path: app.path.trim()
+        last_used_ns: std.time.wall_ns()
+    }
+    remember_secret(mut app, c.id, app.password.clone())
+    if app.error.len() > 0 { return }
+    remember_history(mut app, c.clone())
+    if app.error.len() > 0 { return }
+    open_session(mut app, Session { connection: c, secret: app.password.clone() })
+}
+
+priv fn connect_s3(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } {
+    let aws_region = if app.aws_region.trim().len() == 0 { "us-east-1" } else { app.aws_region.trim() }
+    if app.aws_profile.trim().len() > 0 {
+        match (try resolve_profile(app.aws_profile.trim())) {
+            .Ok(creds) => {
+                let chosen_region = if app.aws_region.trim().len() == 0 { creds.aws_region.clone() } else { aws_region.clone() }
+                let id = Connection.s3_profile_id(app.aws_profile.trim(), chosen_region, app.endpoint.trim())
+                let c = Connection {
+                    id: id.clone()
+                    protocol: "s3"
+                    nickname: app.nickname.trim()
+                    username: creds.access_key.clone()
+                    aws_region: chosen_region
+                    aws_profile: app.aws_profile.trim()
+                    endpoint: app.endpoint.trim()
+                    path: app.path.trim()
+                    last_used_ns: std.time.wall_ns()
+                }
+                remember_history(mut app, c.clone())
+                if app.error.len() > 0 { return }
+                open_session(mut app, Session {
+                    connection: c
+                    secret: creds.secret_key.clone()
+                    session_token: creds.session_token.clone()
+                })
+            }
+            .Err(e) => App.fail(mut app, e.message)
+        }
+        return
+    }
+    if app.access_key.trim().len() == 0 || app.secret_key.trim().len() == 0 {
+        App.fail(mut app, "choose a saved AWS profile or enter access keys")
+        return
+    }
+    let id = Connection.s3_id(app.access_key.trim(), aws_region, app.endpoint.trim())
+    let c = Connection {
+        id: id.clone()
+        protocol: "s3"
+        nickname: app.nickname.trim()
+        username: app.access_key.trim()
+        aws_region
+        endpoint: app.endpoint.trim()
+        path: app.path.trim()
+        last_used_ns: std.time.wall_ns()
+    }
+    remember_secret(mut app, c.id, app.secret_key.clone())
+    if app.error.len() > 0 { return }
+    remember_history(mut app, c.clone())
+    if app.error.len() > 0 { return }
+    open_session(mut app, Session { connection: c, secret: app.secret_key.clone() })
+}
+
+priv fn reconnect(mut app: App, id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } {
+    let .Some(found) = History.find(app.history, id) else {
+        App.fail(mut app, "connection is gone")
+        return
+    }
+    let c = found
+    c.last_used_ns = std.time.wall_ns()
+    if c.protocol == "s3" && c.aws_profile.len() > 0 {
+        match (try resolve_profile(c.aws_profile)) {
+            .Ok(creds) => {
+                c.username = creds.access_key.clone()
+                remember_history(mut app, c.clone())
+                open_session(mut app, Session {
+                    connection: c
+                    secret: creds.secret_key.clone()
+                    session_token: creds.session_token.clone()
+                })
+            }
+            .Err(e) => {
+                app.screen = .Connect
+                app.protocol = 1
+                app.nickname = c.nickname.clone()
+                app.aws_profile = c.aws_profile.clone()
+                app.aws_region = c.aws_region.clone()
+                app.endpoint = c.endpoint.clone()
+                app.path = c.path.clone()
+                App.fail(mut app, e.message)
+            }
+        }
+        return
+    }
+    let secret = load_secret(c.id)
+    if c.protocol == "s3" && secret.len() == 0 {
+        app.screen = .Connect
+        app.protocol = 1
+        app.nickname = c.nickname.clone()
+        app.aws_profile = ""
+        app.access_key = c.username.clone()
+        app.aws_region = c.aws_region.clone()
+        app.endpoint = c.endpoint.clone()
+        app.path = c.path.clone()
+        App.fail(mut app, "enter the secret key to reconnect")
+        return
+    }
+    remember_history(mut app, c.clone())
+    open_session(mut app, Session { connection: c, secret })
+}
+
+priv fn selected_entry(app: App) -> Option<Entry> {
+    for e in app.entries {
+        if e.path == app.selected { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn visible_entries(app: App) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let q = std.text.ascii_lower_str(app.file_query.trim())
+    for e in app.entries {
+        if q.len() == 0 || std.text.ascii_lower_str(e.name).contains(q) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+priv fn format_size(size: u64, dir: bool) -> str {
+    if dir { return "—" }
+    if size < 1024 { return "$size B" }
+    if size < 1024 * 1024 {
+        let kb = size / 1024
+        return "$kb KB"
+    }
+    let mb = size / (1024 * 1024)
+    "$mb MB"
+}
+
+priv fn profile_index(app: App) -> Option<u64> {
+    for i in 0..app.profiles.len() {
+        if app.profiles[i].name == app.aws_profile { return .Some(i) }
+    }
+    .None
+}
+
+priv fn persist_app_queue(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    persist_queue(app.queue) catch {
+        e => App.fail(mut app, e.message)
+    }
+}
+
+priv fn local_kind_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .Dir
+}
+
+priv fn local_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    st.len
+}
+
+priv fn enqueue_transfer(mut app: App, move item: Transfer) needs { std.sys.Env, std.sys.Fs } {
+    Queue.enqueue(mut app.queue, move item)
+    persist_app_queue(mut app)
+}
+
+priv fn finish_worker(mut app: App, ok: bool, message: str, done: u64, total: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if app.worker_id.len() == 0 { return }
+    let id = app.worker_id.clone()
+    let upload = if Queue.find(app.queue, id.clone()) is .Some(found) { found.direction == "upload" } else { false }
+    if ok {
+        Queue.mark(mut app.queue, id.clone(), "complete", "")
+        Queue.set_progress(mut app.queue, id.clone(), if total == 0 { 1 } else { total }, if total == 0 { 1 } else { total })
+        let name = if Queue.find(app.queue, id.clone()) is .Some(done_item) { done_item.name.clone() } else { "item" }
+        App.ok(mut app, "Transferred $name")
+    } else {
+        Queue.mark(mut app.queue, id.clone(), "failed", message.clone())
+        Queue.set_progress(mut app.queue, id.clone(), done, total)
+        App.fail(mut app, message.clone())
+    }
+    cleanup_job(id)
+    app.worker_id = ""
+    app.worker_pid = 0
+    persist_app_queue(mut app)
+    if ok && upload && app.screen is .Browse && app.session is .Some(_) {
+        App.reload(mut app)
+    }
+}
+
+priv fn poll_worker(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if app.worker_id.len() == 0 { return }
+    let .Some(item) = Queue.find(app.queue, app.worker_id.clone()) else {
+        cleanup_job(app.worker_id.clone())
+        app.worker_id = ""
+        app.worker_pid = 0
+        return
+    }
+    match (try job_paths(item.id.clone())) {
+        .Ok(paths) => {
+            let (done, total) = read_progress(paths.2)
+            if total > 0 { Queue.set_progress(mut app.queue, item.id.clone(), done, total) }
+            if read_result(paths.1) is .Some(result) {
+                finish_worker(mut app, result.ok, result.message, result.done, result.total)
+                return
+            }
+        }
+        .Err(_) => ()
+    }
+    if app.worker_pid > 0 && !pid_alive(app.worker_pid) {
+        finish_worker(mut app, false, "Transfer stopped unexpectedly", item.done, item.total)
+    }
+}
+
+priv fn start_next_transfer(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if app.worker_id.len() > 0 { return }
+    let .Some(session) = app.session.clone() else { return }
+    let .Some(next) = Queue.next_waiting(app.queue, session.connection.id.clone()) else { return }
+    match (try job_paths(next.id.clone())) {
+        .Ok(paths) => {
+            let job = TransferJob {
+                id: next.id.clone()
+                direction: next.direction.clone()
+                local: next.local.clone()
+                remote: next.remote.clone()
+                dir: next.dir
+                connection: session.connection.clone()
+                secret: session.secret.clone()
+                session_token: session.session_token.clone()
+                result_path: paths.1
+                progress_path: paths.2
+            }
+            match (try start_job(job)) {
+                .Ok(pid) => {
+                    Queue.mark(mut app.queue, next.id.clone(), "running", "")
+                    app.worker_id = next.id.clone()
+                    app.worker_pid = pid
+                    persist_app_queue(mut app)
+                    App.ok(mut app, "Transferring ${next.name}")
+                }
+                .Err(e) => {
+                    Queue.mark(mut app.queue, next.id.clone(), "failed", e.message.clone())
+                    persist_app_queue(mut app)
+                    App.fail(mut app, e.message)
+                }
+            }
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn pump_queue(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    poll_worker(mut app)
+    start_next_transfer(mut app)
+    let busy = app.worker_id.len() > 0 || Queue.running(app.queue) is .Some(_) || (app.session is .Some(_) && Queue.next_waiting(app.queue, "") is .Some(_))
+    if busy {
+        ui.Cmds.after(mut cmds, std.time.millis(250), .Pump)
+        app.pump_armed = true
+    } else {
+        app.pump_armed = false
+        if app.screen is .Browse && app.session is .Some(_) && app.error.len() == 0 {
+            // keep the last transfer status
+        }
+    }
+}
+
+priv fn stop_selected_transfer(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id = if app.transfer_selected.len() > 0 {
+        app.transfer_selected.clone()
+    } else if app.worker_id.len() > 0 {
+        app.worker_id.clone()
+    } else {
+        ""
+    }
+    if id.len() == 0 {
+        Queue.stop_active(mut app.queue)
+    } else {
+        Queue.stop(mut app.queue, id.clone())
+    }
+    if app.worker_id.len() > 0 && (id.len() == 0 || app.worker_id == id || Queue.find(app.queue, app.worker_id.clone()) is .Some(found) && found.status == "stopped") {
+        kill_pid(app.worker_pid)
+        cleanup_job(app.worker_id.clone())
+        app.worker_id = ""
+        app.worker_pid = 0
+    }
+    persist_app_queue(mut app)
+    App.ok(mut app, "Transfer stopped")
+}
+
+priv fn resume_selected_transfer(mut app: App) needs { std.sys.Env, std.sys.Fs } {
+    if app.transfer_selected.len() > 0 {
+        Queue.resume(mut app.queue, app.transfer_selected.clone())
+    } else {
+        Queue.resume_stopped(mut app.queue)
+    }
+    persist_app_queue(mut app)
+    App.ok(mut app, "Transfer resumed")
+}
+
+priv fn queue_download(mut app: App, entry: Entry) needs { std.sys.Env, std.sys.Fs, ui.desktop.Host } {
+    let .Some(session) = app.session.clone() else { return }
+    let local = if entry.dir {
+        let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            can_choose_files: false
+            can_choose_directories: true
+            prompt: .Some("Download")
+        }) ?? .None
+        if picked is .Some(paths) && paths.len() > 0 {
+            std.path.join(paths[0].clone(), entry.name.clone())
+        } else {
+            return
+        }
+    } else {
+        let dest = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(entry.name.clone()) }) ?? .None
+        if dest is .Some(path) { path } else { return }
+    }
+    let id = "t${app.next_transfer}"
+    app.next_transfer += 1
+    enqueue_transfer(mut app, Transfer {
+        id
+        name: entry.name.clone()
+        direction: "download"
+        local
+        remote: entry.path.clone()
+        dir: entry.dir
+        size: entry.size
+        connection_id: session.connection.id.clone()
+        connection_title: Connection.title(session.connection.clone())
+    })
+    App.ok(mut app, "Queued ${entry.name}")
+}
+
+priv fn queue_uploads(mut app: App, paths: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(session) = app.session.clone() else { return }
+    if paths.len() == 0 { return }
+    let connection_id = session.connection.id.clone()
+    let connection_title = Connection.title(session.connection)
+    for local in paths {
+        let name = leaf_name(local)
+        let dir = local_kind_dir(local)
+        let id = "t${app.next_transfer}"
+        app.next_transfer += 1
+        enqueue_transfer(mut app, Transfer {
+            id
+            name: name.clone()
+            direction: "upload"
+            local: local.clone()
+            remote: join_remote(app.cwd, name)
+            dir
+            size: local_size(local)
+            connection_id: connection_id.clone()
+            connection_title: connection_title.clone()
+        })
+    }
+    App.ok(mut app, "Queued ${paths.len()} upload(s)")
+}
+
+priv fn profile_labels(app: App) -> Vec<str> {
+    let labels: Vec<str> = []
+    for p in app.profiles {
+        if p.aws_region.len() > 0 {
+            labels.push("${p.name}  ${p.aws_region}")
+        } else {
+            labels.push(p.name.clone())
+        }
+    }
+    labels
+}
+
+pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost, ui.desktop.Host } {
+    match move msg {
+        .Query(v) => app.query = v,
+        .FileQuery(v) => app.file_query = v,
+        .OpenConnect => {
+            app.screen = .Connect
+            app.error = ""
+            app.profile_open = false
+            app.profiles = load_saved_profiles() ?? app.profiles.clone()
+            if app.aws_profile.len() == 0 {
+                app.aws_profile = preferred_profile(app.profiles.clone())
+            }
+            if app.aws_profile.len() > 0 && app.aws_region.trim().len() == 0 {
+                app.aws_region = profile_aws_region(app.profiles.clone(), app.aws_profile.clone())
+            }
+        }
+        .Protocol(i) => {
+            app.protocol = i
+            app.error = ""
+        }
+        .Back => {
+            app.screen = if app.session is .Some(_) { .Browse } else { .Home }
+            app.error = ""
+            app.profile_open = false
+        }
+        .ShowTransfers => {
+            app.screen = .Transfers
+            app.error = ""
+        }
+        .SelectTransfer(id) => app.transfer_selected = id,
+        .StopTransfer => stop_selected_transfer(mut app),
+        .ResumeTransfer => resume_selected_transfer(mut app),
+        .ClearTransfers => {
+            Queue.clear_completed(mut app.queue)
+            persist_app_queue(mut app)
+            App.ok(mut app, "Cleared completed transfers")
+        }
+        .Pump => app.pump_armed = false,
+        .Nickname(v) => app.nickname = v,
+        .Host(v) => app.host = v,
+        .Port(v) => app.port = v,
+        .Username(v) => app.username = v,
+        .Password(v) => app.password = v,
+        .Path(v) => app.path = v,
+        .AccessKey(v) => app.access_key = v,
+        .SecretKey(v) => app.secret_key = v,
+        .AwsRegion(v) => app.aws_region = v,
+        .Endpoint(v) => app.endpoint = v,
+        .Folder(v) => app.folder = v,
+        .ToggleProfiles => app.profile_open = !app.profile_open,
+        .PickProfile(i) => {
+            app.profile_open = false
+            if i < app.profiles.len() {
+                let p = app.profiles[i].clone()
+                app.aws_profile = p.name.clone()
+                if p.aws_region.len() > 0 { app.aws_region = p.aws_region.clone() }
+                app.access_key = ""
+                app.secret_key = ""
+            }
+        }
+        .UseManualKeys => {
+            app.aws_profile = ""
+            app.profile_open = false
+        }
+        .RefreshProfiles => {
+            app.profiles = load_saved_profiles() ?? []
+            App.ok(mut app, "${app.profiles.len()} AWS profiles")
+        }
+        .Connect => {
+            if app.protocol == 1 { connect_s3(mut app) } else { connect_sftp(mut app) }
+        }
+        .Reconnect(id) => reconnect(mut app, id),
+        .Forget(id) => {
+            History.forget(mut app.history, id.clone())
+            drop_secret(id) catch {
+                e => App.fail(mut app, e.message)
+            }
+            persist_history(app.history) catch {
+                e => App.fail(mut app, e.message)
+            }
+            App.ok(mut app, "Removed from history")
+        }
+        .Open(path) => {
+            app.cwd = path
+            app.selected = ""
+            App.reload(mut app)
+        }
+        .Select(path) => {
+            if app.selected == path {
+                let .Some(entry) = selected_entry(app.clone()) else {
+                    app.selected = path
+                    pump_queue(mut app, mut cmds)
+                    return
+                }
+                if entry.dir {
+                    app.cwd = entry.path
+                    app.selected = ""
+                    App.reload(mut app)
+                }
+            } else {
+                app.selected = path
+            }
+        }
+        .Up => {
+            app.cwd = parent_remote(app.cwd)
+            app.selected = ""
+            App.reload(mut app)
+        }
+        .Refresh => {
+            if app.screen is .Browse {
+                App.reload(mut app)
+            } else {
+                app.profiles = load_saved_profiles() ?? []
+                App.ok(mut app, "Ready")
+            }
+        }
+        .Download => {
+            let .Some(_) = app.session.clone() else { return }
+            let .Some(entry) = selected_entry(app.clone()) else {
+                App.fail(mut app, "select a file or folder to download")
+                pump_queue(mut app, mut cmds)
+                return
+            }
+            queue_download(mut app, entry)
+        }
+        .Upload => {
+            let .Some(_) = app.session.clone() else { return }
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                can_choose_files: true
+                can_choose_directories: true
+                allows_multiple: true
+            }) ?? .None
+            if picked is .Some(paths) {
+                queue_uploads(mut app, paths)
+            }
+        }
+        .Mkdir => {
+            let .Some(session) = app.session.clone() else { return }
+            if app.folder.trim().len() == 0 {
+                App.fail(mut app, "folder name is required")
+                return
+            }
+            let remote = join_remote(app.cwd, app.folder.trim())
+            match (try remote_mkdir(session, remote)) {
+                .Ok(_) => {
+                    app.folder = ""
+                    App.reload(mut app)
+                }
+                .Err(e) => App.fail(mut app, e.message)
+            }
+        }
+        .Delete => {
+            let .Some(session) = app.session.clone() else { return }
+            let .Some(entry) = selected_entry(app.clone()) else {
+                App.fail(mut app, "select an item to delete")
+                return
+            }
+            match (try remote_delete(session, entry.path, entry.dir)) {
+                .Ok(_) => {
+                    app.selected = ""
+                    App.reload(mut app)
+                }
+                .Err(e) => App.fail(mut app, e.message)
+            }
+        }
+        .Disconnect => {
+            app.session = .None
+            app.entries = []
+            app.screen = .Home
+            App.ok(mut app, "Disconnected")
+        }
+    }
+    pump_queue(mut app, mut cmds)
+}
+
+priv fn kit_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled }, .Light, move msg)
+}
+
+priv fn light_field(mut v: ui.View<Msg>, width: ui.Sizing) -> ui.FieldSpec {
+    let t = ui.Theme.light()
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xffffff, 1.0))
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    ui.FieldSpec { w: width, style }
+}
+
+priv fn labeled(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) {
+    let t = ui.Theme.light()
+    v.row("$key-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.text_box("$key-label", label, .Fixed { pt: 92.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+        v.field(key, label, value, light_field(mut v, .Fill), send)
+    }
+}
+
+priv fn draw_toolbar(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let bar = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(10.0, 8.0)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    let connected = app.session is .Some(_)
+    v.row("toolbar", ui.Box { gap: 6.0, align: .Center, style: bar }) { mut v =>
+        v.text("brand", "Preen", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, 0) }))
+        kit_btn(mut v, "open", "Open Connection", .Primary, false, .OpenConnect)
+        kit_btn(mut v, "upload", "Upload", .Secondary, !connected, .Upload)
+        kit_btn(mut v, "download", "Download", .Secondary, !connected, .Download)
+        kit_btn(mut v, "mkdir", "New Folder", .Secondary, !connected, .Mkdir)
+        kit_btn(mut v, "refresh", "Refresh", .Secondary, false, .Refresh)
+        kit_btn(mut v, "disconnect", "Disconnect", .Secondary, !connected, .Disconnect)
+        kit_btn(mut v, "transfers", "Transfers", .Secondary, false, .ShowTransfers)
+        if app.screen is .Browse {
+            v.field("file-query", "Search", app.file_query.clone(), light_field(mut v, .Fixed { pt: 180.0 }), |move s| Msg.FileQuery(s))
+        } else {
+            v.field("query", "Search history", app.query.clone(), light_field(mut v, .Fixed { pt: 180.0 }), |move s| Msg.Query(s))
+        }
+    }
+}
+
+priv fn draw_pathbar(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let bar = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.xy(10.0, 6.0)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    v.row("pathbar", ui.Box { gap: 8.0, align: .Center, style: bar }) { mut v =>
+        kit_btn(mut v, "up", "▲", .Ghost, !(app.screen is .Browse), .Up)
+        let path = if app.screen is .Browse {
+            app.cwd.clone()
+        } else if app.screen is .Connect {
+            "Open Connection"
+        } else if app.screen is .Transfers {
+            "Transfers"
+        } else {
+            "History"
+        }
+        v.text("cwd", path, v.style(ui.Style { color: .Some(t.text) }))
+        if app.screen is .Browse {
+            v.field("folder", "New folder", app.folder.clone(), light_field(mut v, .Fixed { pt: 160.0 }), |move s| Msg.Folder(s))
+        }
+    }
+}
+
+priv fn draw_status(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let bar = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(10.0, 6.0)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    let left = if app.error.len() > 0 { app.error.clone() } else { app.status.clone() }
+    let color = if app.error.len() > 0 { t.accent } else { t.muted }
+    v.row("status", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.text("status-text", left, v.style(ui.Style { color: .Some(color) }))
+        let right = if app.screen is .Browse {
+            "${visible_entries(app.clone()).len()} shown"
+        } else if app.screen is .Transfers {
+            Queue.summary(app.queue)
+        } else {
+            "${History.filtered(app.history, app.query).len()} connections · ${Queue.summary(app.queue)}"
+        }
+        v.text("status-count", right, v.style(ui.Style { color: .Some(t.muted) }))
+    }
+}
+
+pub fn App.draw(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        draw_toolbar(app.clone(), mut v)
+        draw_pathbar(app.clone(), mut v)
+        v.col("body", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut v =>
+            match app.screen {
+                .Home => draw_home(app.clone(), mut v),
+                .Connect => draw_connect(app.clone(), mut v),
+                .Browse => draw_browse(app.clone(), mut v),
+                .Transfers => draw_transfers(app.clone(), mut v)
+            }
+        }
+        draw_status(app, mut v)
+    }
+}
+
+priv fn header_cell(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing) {
+    let t = ui.Theme.light()
+    v.text_box(key, label, width, .Hug, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0) }))
+}
+
+priv fn file_icon_size() -> ui.Size {
+    ui.Size { w: 16.0, h: 16.0 }
+}
+
+priv fn draw_file_icon(mut v: ui.View<Msg>, key: str, name: str, dir: bool) {
+    v.icon(key, file_icon_spec(name, dir), file_icon_size(), ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native {} })
+}
+
+priv fn name_header(mut v: ui.View<Msg>, key: str) {
+    v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        v.spacer("$key-icon", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 })
+        header_cell(mut v, "$key-label", "Name", .Fill)
+    }
+}
+
+priv fn draw_home(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let head = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 6.0) })
+    v.row("hist-head", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
+        header_cell(mut v, "h-name", "Name", .Fill)
+        header_cell(mut v, "h-proto", "Protocol", .Fixed { pt: 80.0 })
+        header_cell(mut v, "h-loc", "Location", .Fixed { pt: 260.0 })
+        header_cell(mut v, "h-path", "Path", .Fixed { pt: 140.0 })
+        header_cell(mut v, "h-act", "", .Fixed { pt: 72.0 })
+    }
+    ui.kit.divider_h(mut v, "hist-div", .Light)
+    let rows = History.filtered(app.history, app.query)
+    v.scroll("history", ui.Box { h: .Fill }) { mut v =>
+        if rows.len() == 0 {
+            ui.kit.empty_state(mut v, "empty-hist", "", "No connections yet", "Open a connection to add it to this history.", "Open Connection", .Light, .Some(.OpenConnect))
+        }
+        for i in 0..rows.len() {
+            let c = rows[i].clone()
+            let row_bg = if i % 2 == 0 { t.surface } else { t.bg }
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 4.0) }) }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.button_styled("open", Connection.title(c.clone()), v.style(ui.Style { color: .Some(t.text), bg: .Some(row_bg) }), Msg.Reconnect(c.id.clone()))
+                }
+                v.text_box("proto", c.protocol.clone(), .Fixed { pt: 80.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                v.text_box("loc", Connection.subtitle(c.clone()), .Fixed { pt: 260.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                let path = if c.path.len() == 0 { "—" } else { c.path.clone() }
+                v.text_box("path", path, .Fixed { pt: 140.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                kit_btn(mut v, "forget", "Remove", .Ghost, false, Msg.Forget(c.id.clone()))
+            }
+        }
+    }
+}
+
+priv fn draw_connect(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    v.scroll("connect", ui.Box { h: .Fill, pad: ui.Insets.all(18.0) }) { mut v =>
+        ui.kit.panel(mut v, "connect-panel", 16.0, 12.0, .Light) { mut v =>
+            v.text("connect-title", "Open Connection", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, 0) }))
+            ui.kit.segments(mut v, "proto", ["SFTP", "Amazon S3"], app.protocol, 240.0, .Light, { i => Msg.Protocol(i) })
+            labeled(mut v, "nickname", "Nickname", app.nickname.clone(), |move s| Msg.Nickname(s))
+            if app.protocol == 0 {
+                labeled(mut v, "host", "Server", app.host.clone(), |move s| Msg.Host(s))
+                labeled(mut v, "port", "Port", app.port.clone(), |move s| Msg.Port(s))
+                labeled(mut v, "username", "Username", app.username.clone(), |move s| Msg.Username(s))
+                labeled(mut v, "password", "Password", app.password.clone(), |move s| Msg.Password(s))
+            } else {
+                v.row("profile-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.text_box("profile-label", "AWS profile", .Fixed { pt: 92.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                    let labels = profile_labels(app.clone())
+                    ui.kit.select(mut v, "profile", "No saved profile", labels.view_of(), profile_index(app.clone()), app.profile_open, .Light, .ToggleProfiles, { i => Msg.PickProfile(i) })
+                    kit_btn(mut v, "reload-profiles", "Reload", .Ghost, false, .RefreshProfiles)
+                }
+                if app.profiles.len() == 0 {
+                    v.text("no-profiles", "No saved AWS profiles were found in ~/.aws.", v.style(ui.Style { color: .Some(t.muted) }))
+                } else {
+                    v.text("profile-count", "${app.profiles.len()} saved profiles detected", v.style(ui.Style { color: .Some(t.muted) }))
+                }
+                labeled(mut v, "aws_region", "Region", app.aws_region.clone(), |move s| Msg.AwsRegion(s))
+                labeled(mut v, "endpoint", "Endpoint", app.endpoint.clone(), |move s| Msg.Endpoint(s))
+                if app.aws_profile.len() == 0 {
+                    labeled(mut v, "access", "Access key", app.access_key.clone(), |move s| Msg.AccessKey(s))
+                    labeled(mut v, "secret", "Secret key", app.secret_key.clone(), |move s| Msg.SecretKey(s))
+                } else {
+                    v.row("manual-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.text("using-profile", "Using saved profile ${app.aws_profile}", v.style(ui.Style { color: .Some(t.muted) }))
+                        kit_btn(mut v, "manual", "Enter keys instead", .Ghost, false, .UseManualKeys)
+                    }
+                }
+            }
+            labeled(mut v, "path", "Path", app.path.clone(), |move s| Msg.Path(s))
+            v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                kit_btn(mut v, "back", "Cancel", .Secondary, false, .Back)
+                kit_btn(mut v, "connect", "Connect", .Primary, false, .Connect)
+            }
+        }
+    }
+}
+
+priv fn draw_browse(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    let head = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 6.0) })
+    v.row("file-head", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
+        name_header(mut v, "f-name")
+        header_cell(mut v, "f-size", "Size", .Fixed { pt: 90.0 })
+        header_cell(mut v, "f-kind", "Kind", .Fixed { pt: 90.0 })
+    }
+    ui.kit.divider_h(mut v, "file-div", .Light)
+    let rows = visible_entries(app)
+    v.scroll("files", ui.Box { h: .Fill }) { mut v =>
+        if rows.len() == 0 {
+            v.text("empty-files", "This folder is empty", v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.all(16.0) }))
+        }
+        for i in 0..rows.len() {
+            let e = rows[i].clone()
+            let selected = e.path == app.selected
+            let row_bg = if selected {
+                t.accent.with_alpha(0.16)
+            } else if i % 2 == 0 {
+                t.surface
+            } else {
+                t.bg
+            }
+            let kind = if e.dir { "Folder" } else { "File" }
+            let name = if e.dir { "${e.name}/" } else { e.name.clone() }
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 3.0) }) }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    draw_file_icon(mut v, "ico", e.name.clone(), e.dir)
+                    v.button_styled("sel", name, v.style(ui.Style { color: .Some(t.text), bg: .Some(row_bg) }), Msg.Select(e.path.clone()))
+                }
+                v.text_box("size", format_size(e.size, e.dir), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                v.text_box("kind", kind, .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+            }
+        }
+    }
+}
+
+priv fn transfer_progress(t: Transfer) -> f32 {
+    if t.status == "complete" { return 1.0 }
+    if t.total == 0 { return 0.0 }
+    let pct = t.done.to_f64() / t.total.to_f64()
+    if pct > 1.0 { 1.0 } else { pct.to_f32() }
+}
+
+priv fn draw_transfers(app: App, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    v.row("xfer-actions", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+        kit_btn(mut v, "xfer-back", "Back", .Secondary, false, .Back)
+        kit_btn(mut v, "xfer-stop", "Stop", .Secondary, false, .StopTransfer)
+        kit_btn(mut v, "xfer-resume", "Resume", .Secondary, false, .ResumeTransfer)
+        kit_btn(mut v, "xfer-clear", "Clear Completed", .Secondary, false, .ClearTransfers)
+        v.text("xfer-hint", "Click a folder twice to open it. Transfers keep running while you browse.", v.style(ui.Style { color: .Some(t.muted) }))
+    }
+    let head = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 6.0) })
+    v.row("xfer-head", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
+        name_header(mut v, "x-name")
+        header_cell(mut v, "x-dir", "Direction", .Fixed { pt: 90.0 })
+        header_cell(mut v, "x-status", "Status", .Fixed { pt: 90.0 })
+        header_cell(mut v, "x-prog", "Progress", .Fixed { pt: 140.0 })
+        header_cell(mut v, "x-conn", "Connection", .Fixed { pt: 160.0 })
+    }
+    ui.kit.divider_h(mut v, "xfer-div", .Light)
+    v.scroll("transfers", ui.Box { h: .Fill }) { mut v =>
+        if app.queue.items.len() == 0 {
+            ui.kit.empty_state(mut v, "empty-xfer", "", "No transfers yet", "Upload or download a file to add it to this queue.", "Back", .Light, .Some(.Back))
+        }
+        for i in 0..app.queue.items.len() {
+            let item = app.queue.items[i].clone()
+            let selected = item.id == app.transfer_selected
+            let row_bg = if selected {
+                t.accent.with_alpha(0.16)
+            } else if i % 2 == 0 {
+                t.surface
+            } else {
+                t.bg
+            }
+            let direction = if item.direction == "upload" { "Upload" } else { "Download" }
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 4.0) }) }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    draw_file_icon(mut v, "ico", item.name.clone(), item.dir)
+                    v.button_styled("sel", item.name.clone(), v.style(ui.Style { color: .Some(t.text), bg: .Some(row_bg) }), Msg.SelectTransfer(item.id.clone()))
+                }
+                v.text_box("dir", direction, .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                v.text_box("status", Transfer.label(item.clone()), .Fixed { pt: 90.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+                v.row("prog", ui.Box { w: .Fixed { pt: 140.0 }, gap: 6.0, align: .Center }) { mut v =>
+                    ui.kit.progress_bar(mut v, "bar", transfer_progress(item.clone()), 80.0, .Light)
+                    v.text("prog-text", Transfer.progress_text(item.clone()), v.style(ui.Style { color: .Some(t.muted) }))
+                }
+                v.text_box("conn", item.connection_title.clone(), .Fixed { pt: 160.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
+            }
+            if item.error.len() > 0 {
+                v.text("err-$i", item.error.clone(), v.style(ui.Style { color: .Some(t.accent), pad: ui.Insets.xy(12.0, 0.0) }))
+            }
+        }
+    }
+}
