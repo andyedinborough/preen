@@ -281,8 +281,45 @@ priv fn finish_sftp(cmd: std.sys.Command) -> str needs { std.sys.Process } fails
     }
     if out.timed_out { fail Fail.of("SFTP timed out") }
     if succeeded(out.status) { return out.stdout }
-    let detail = if out.stderr.trim().len() > 0 { out.stderr.trim() } else { out.stdout.trim() }
+    let detail = sftp_failure_detail(out.stderr, out.stdout)
+    if detail.len() == 0 { fail Fail.of("SFTP failed") }
     fail Fail.of("SFTP failed: $detail")
+}
+
+priv fn sftp_failure_detail(stderr: str, stdout: str) -> str {
+    let from_err = sftp_diagnostics(stderr)
+    if from_err.len() > 0 { return from_err }
+    sftp_diagnostics(stdout)
+}
+
+priv fn sftp_diagnostics(text: str) -> str {
+    let kept: Vec<str> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 { continue }
+        if sftp_diagnostic_line(trimmed) { kept.push(trimmed) }
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn sftp_diagnostic_line(line: str) -> bool {
+    if line.starts_with("Warning: Permanently added") { return false }
+    if line.starts_with("ssh:") || line.starts_with("sftp:") { return true }
+    if line.starts_with("Connection closed") { return true }
+    if line.starts_with("Connection refused") { return true }
+    if line.starts_with("Connection timed out") { return true }
+    if line.starts_with("Connection reset") { return true }
+    if line.starts_with("Host key verification failed") { return true }
+    if line.starts_with("Could not resolve hostname") { return true }
+    if line.starts_with("Received disconnect") { return true }
+    if line.starts_with("Disconnected from") { return true }
+    if line.starts_with("Lost connection") { return true }
+    if line.starts_with("No route to host") { return true }
+    if line.starts_with("client_loop:") { return true }
+    if line.starts_with("kex_exchange_identification:") { return true }
+    if line.contains("Permission denied") { return true }
+    if line.contains("'s password:") || line.ends_with("password:") { return true }
+    line.contains("@") && line.contains(": ")
 }
 
 pub fn parse_pwd(text: str) -> str {

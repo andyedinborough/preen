@@ -21,10 +21,26 @@ pub fn browser_menu_entries(entry: Option<Entry>) -> Vec<ui.kit.MenuEntry> {
     out
 }
 
+pub fn path_menu_entries(cwd: str) -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = []
+    for path in ancestor_paths(cwd) {
+        out.push(.Action { id: path.clone(), label: path.clone() })
+    }
+    out
+}
+
+pub fn header_menu_entries(show_hidden: bool) -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = []
+    let mark = if show_hidden { "✓" } else { "" }
+    out.push(.Action { id: "hidden", label: "Hidden Files", shortcut: mark })
+    out
+}
+
 pub fn connection_menu_entries() -> Vec<ui.kit.MenuEntry> {
     let out: Vec<ui.kit.MenuEntry> = []
     out.push(.Action { id: "connect", label: "Connect" })
     out.push(.Action { id: "edit", label: "Edit" })
+    out.push(.Action { id: "duplicate", label: "Duplicate" })
     out.push(.Separator)
     out.push(.Action { id: "remove", label: "Remove", destructive: true })
     out
@@ -41,4 +57,40 @@ pub fn browser_menu_id(entries: Vec<ui.kit.MenuEntry>, index: u32) -> str {
 
 pub fn edit_changed(modified_ns: i64, size: u64, next_ns: i64, next_size: u64) -> bool {
     modified_ns != next_ns || size != next_size
+}
+
+/// Height of a menu panel, including padding, rows, and separators.
+pub fn menu_height(entries: Vec<ui.kit.MenuEntry>) -> f32 {
+    let h: f32 = 8.0
+    for i in 0..entries.len() {
+        match entries[i] {
+            ui.kit.MenuEntry.Separator => h += 9.0
+            ui.kit.MenuEntry.SectionHeader { label: _ } => h += 24.0
+            ui.kit.MenuEntry.Action { id: _, label: _, shortcut: _, disabled: _, destructive: _ } => h += 28.0
+        }
+    }
+    h
+}
+
+/// Places a menu at its anchor, keeping the panel inside the window.
+pub fn menu_origin(anchor_x: f32, anchor_y: f32, width: f32, height: f32, view_w: f32, view_h: f32, align_end: bool) -> (f32, f32) {
+    let margin: f32 = 8.0
+    let left = if align_end { anchor_x - width } else { anchor_x }
+    let x = if view_w > width + margin * 2.0 {
+        std.num.clamp(left, margin, view_w - width - margin)
+    } else if left < margin {
+        margin
+    } else {
+        left
+    }
+    let below = anchor_y
+    let y = if view_h > height + margin * 2.0 && below + height > view_h - margin {
+        let flipped = anchor_y - height
+        if flipped < margin { margin } else { flipped }
+    } else if below < margin {
+        margin
+    } else {
+        below
+    }
+    (x, y)
 }

@@ -98,6 +98,23 @@ pub fn Connection.s3_profile_id(profile: str, aws_region: str, endpoint: str) ->
     }
 }
 
+/// The history id implied by a connection's server fields.
+pub fn Connection.canonical_id(c: Connection) -> str {
+    if c.protocol == "s3" {
+        if c.aws_profile.len() > 0 {
+            return Connection.s3_profile_id(c.aws_profile, c.aws_region, c.endpoint)
+        }
+        return Connection.s3_id(c.username, c.aws_region, c.endpoint)
+    }
+    Connection.sftp_id(c.host, c.port, c.username)
+}
+
+/// Nickname shown for a duplicated connection.
+pub fn Connection.copy_label(c: Connection) -> str {
+    let title = Connection.title(c)
+    "$title copy"
+}
+
 pub fn History.remember(mut h: History, move c: Connection) {
     let id = c.id.clone()
     let kept: Vec<Connection> = []
@@ -163,4 +180,15 @@ pub fn History.find(h: History, id: str) -> Option<Connection> {
         if c.id == id { return .Some(c.clone()) }
     }
     .None
+}
+
+/// An unused history id for a copy of `id`.
+pub fn History.free_copy_id(h: History, id: str) -> str {
+    let first = "$id#copy"
+    if History.find(h, first) is .None { return first }
+    for n in 2..1000 {
+        let candidate = "$first-$n"
+        if History.find(h, candidate) is .None { return candidate }
+    }
+    "$first-1000"
 }

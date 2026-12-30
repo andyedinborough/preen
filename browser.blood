@@ -1,0 +1,195 @@
+namespace preen
+
+/// One visible row in the folder tree.
+@derive(Eq)
+pub struct BrowserRow {
+    pub entry: Entry
+    pub depth: u64
+    pub expanded: bool
+}
+
+/// Children loaded for one expanded folder.
+@derive(std.Json, Eq)
+pub struct FolderListing {
+    pub path: str
+    pub entries: Vec<Entry>
+}
+
+/// Names that start with `.` stay hidden until the user asks to show them.
+pub fn hidden_name(name: str) -> bool {
+    name.starts_with(".")
+}
+
+pub fn extension_label(name: str, dir: bool) -> str {
+    if dir { return "None" }
+    match (try std.path.extension(leaf_name(name))) {
+        .Ok(ext) => {
+            if ext.len() == 0 { "None" } else { ext }
+        }
+        .Err(_) => "None"
+    }
+}
+
+pub fn browser_size(size: u64, dir: bool) -> str {
+    if dir { return "--" }
+    if size < 1024 { return "$size B" }
+    if size < 1024 * 1024 {
+        let kb = size / 1024
+        return "$kb KB"
+    }
+    let mb = size / (1024 * 1024)
+    "$mb MB"
+}
+
+pub fn browser_modified(modified: str) -> str {
+    if modified.len() == 0 { "--" } else { modified.clone() }
+}
+
+/// Turn an S3 `LastModified` timestamp into `YYYY-MM-DD HH:MM`.
+pub fn short_modified(modified: str) -> str {
+    let text = modified.trim()
+    if text.len() >= 16 && text.byte(4) == '-' && text.byte(7) == '-' && text.byte(10) == 'T' {
+        let date: view str = text[0..10]
+        let time: view str = text[11..16]
+        return "${date.to_owned()} ${time.to_owned()}"
+    }
+    text
+}
+
+pub fn path_expanded(expanded: Vec<str>, path: str) -> bool {
+    expanded.contains(path)
+}
+
+pub fn listing_for(listings: Vec<FolderListing>, path: str) -> Option<Vec<Entry>> {
+    for item in listings {
+        if item.path == path { return .Some(item.entries.clone()) }
+    }
+    .None
+}
+
+pub fn find_listed(entries: Vec<Entry>, listings: Vec<FolderListing>, path: str) -> Option<Entry> {
+    if path.len() == 0 { return .None }
+    for e in entries {
+        if e.path == path { return .Some(e.clone()) }
+    }
+    for listing in listings {
+        for e in listing.entries {
+            if e.path == path { return .Some(e.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn sort_entries(move entries: Vec<Entry>) -> Vec<Entry> {
+    entries.sort_by { a, b =>
+        if a.dir && !b.dir {
+            .Less
+        } else if !a.dir && b.dir {
+            .Greater
+        } else {
+            let left = std.text.ascii_lower_str(a.name)
+            let right = std.text.ascii_lower_str(b.name)
+            if left < right {
+                .Less
+            } else if left > right {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    entries
+}
+
+pub fn browser_rows(entries: Vec<Entry>, listings: Vec<FolderListing>, expanded: Vec<str>, show_hidden: bool, query: str) -> Vec<BrowserRow> {
+    let rows: Vec<BrowserRow> = []
+    append_rows(mut rows, entries, listings, expanded, show_hidden, query.trim(), 0)
+    rows
+}
+
+priv fn name_matches(name: str, query: str) -> bool {
+    if query.len() == 0 { return true }
+    std.text.ascii_lower_str(name).contains(std.text.ascii_lower_str(query))
+}
+
+priv fn branch_matches(entry: Entry, listings: Vec<FolderListing>, expanded: Vec<str>, show_hidden: bool, query: str) -> bool {
+    if !show_hidden && hidden_name(entry.name) { return false }
+    if name_matches(entry.name, query) { return true }
+    if !entry.dir || !path_expanded(expanded, entry.path) { return false }
+    let .Some(kids) = listing_for(listings, entry.path) else { return false }
+    for kid in kids {
+        if branch_matches(kid, listings, expanded, show_hidden, query) { return true }
+    }
+    false
+}
+
+priv fn append_rows(mut rows: Vec<BrowserRow>, entries: Vec<Entry>, listings: Vec<FolderListing>, expanded: Vec<str>, show_hidden: bool, query: str, depth: u64) {
+    let sorted = sort_entries(entries.clone())
+    for entry in sorted {
+        if !branch_matches(entry, listings, expanded, show_hidden, query) { continue }
+        let open = entry.dir && path_expanded(expanded, entry.path)
+        rows.push(BrowserRow { entry: entry.clone(), depth, expanded: open })
+        if open {
+            let kids = listing_for(listings, entry.path) ?? []
+            append_rows(mut rows, kids, listings, expanded, show_hidden, query, depth + 1)
+        }
+    }
+}
+
+/// Index of the next or previous list row. Empty lists return none.
+/// With no current row, Down picks the first and Up picks the last.
+pub fn list_neighbor(len: u64, current: Option<u64>, down: bool) -> Option<u64> {
+    if len == 0 { return .None }
+    if current is .Some(i) {
+        if i >= len { return .None }
+        if down {
+            if i + 1 < len { return .Some(i + 1) }
+            return .Some(i)
+        }
+        if i == 0 { return .Some(0) }
+        return .Some(i - 1)
+    }
+    if down { .Some(0) } else { .Some(len - 1) }
+}
+
+/// Index of `path` in the visible browser rows.
+pub fn row_index(rows: Vec<BrowserRow>, path: str) -> Option<u64> {
+    if path.len() == 0 { return .None }
+    for i in 0..rows.len() {
+        if rows[i].entry.path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// The next visible row when it is a child of `path`, used after Right expands a folder.
+pub fn child_row_path(rows: Vec<BrowserRow>, path: str) -> Option<str> {
+    for i in 0..rows.len() {
+        if rows[i].entry.path == path {
+            if i + 1 < rows.len() && rows[i + 1].depth > rows[i].depth {
+                return .Some(rows[i + 1].entry.path.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn collapse_paths(expanded: Vec<str>, path: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    let prefix = "$path/"
+    for item in expanded {
+        if item == path || item.starts_with(prefix) { continue }
+        kept.push(item.clone())
+    }
+    kept
+}
+
+pub fn drop_listings(listings: Vec<FolderListing>, path: str) -> Vec<FolderListing> {
+    let kept: Vec<FolderListing> = []
+    let prefix = "$path/"
+    for item in listings {
+        if item.path == path || item.path.starts_with(prefix) { continue }
+        kept.push(item.clone())
+    }
+    kept
+}

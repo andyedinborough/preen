@@ -314,6 +314,7 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
     let take = ""
     let key = ""
     let size: u64 = 0
+    let modified = ""
     loop {
         let step = scanner.next() catch {
             _ => fail Fail.of("S3 object list XML is not valid")
@@ -329,14 +330,16 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
                         in_contents = true
                         key = ""
                         size = 0
+                        modified = ""
                     }
                     if name == "CommonPrefixes" { in_common = true }
-                    if in_contents && (name == "Key" || name == "Size") { take = name.clone() }
+                    if in_contents && (name == "Key" || name == "Size" || name == "LastModified") { take = name.clone() }
                     if in_common && name == "Prefix" { take = "CommonPrefix" }
                 } else if token.kind is .Text && take.len() > 0 {
                     let value = xml.decode(token.content(buf))
                     if take == "Key" { key = value.clone() }
                     if take == "Size" { size = std.num.parse_u64(value.trim()) ?? 0 }
+                    if take == "LastModified" { modified = short_modified(value) }
                     if take == "CommonPrefix" {
                         let p = value.trim()
                         if p != prefix {
@@ -355,7 +358,7 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
                     take = ""
                 } else if token.kind is .EndTag {
                     let name = local_name(token, buf)
-                    if name == "Key" || name == "Size" || name == "Prefix" { take = "" }
+                    if name == "Key" || name == "Size" || name == "LastModified" || name == "Prefix" { take = "" }
                     if name == "Contents" {
                         if key.len() > 0 && !key.ends_with("/") && key != prefix {
                             out.push(Entry {
@@ -363,7 +366,7 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
                                 path: "/$bucket/$key"
                                 dir: false
                                 size
-                                modified: ""
+                                modified: modified.clone()
                             })
                         }
                         in_contents = false

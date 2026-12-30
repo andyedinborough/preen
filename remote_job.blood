@@ -1,0 +1,188 @@
+namespace preen
+
+/// One browser operation run outside the window so the busy indicator can spin.
+@derive(std.Json, Eq)
+pub struct RemoteJob {
+    pub id: str
+    pub op: str
+    pub connection: Connection
+    pub secret: str
+    pub session_token: str = ""
+    pub path: str = ""
+    pub dest: str = ""
+    pub dir: bool = false
+    pub expanded: Vec<str> = []
+    pub local: str = ""
+    pub result_path: str
+}
+
+@derive(std.Json, Eq)
+pub struct RemoteResult {
+    pub ok: bool = false
+    pub message: str = ""
+    pub home: str = ""
+    pub entries: Vec<Entry> = []
+    pub listings: Vec<FolderListing> = []
+}
+
+pub fn remote_job_paths(id: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let dir = ensure_work_dir()?
+    (std.path.join(dir, "remote-$id.json"), std.path.join(dir, "remote-$id.result.json"))
+}
+
+pub fn start_remote_job(job: RemoteJob) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let paths = remote_job_paths(job.id)?
+    std.sys.write_text(paths.0, std.json.encode(job)) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write the remote job")
+    }
+    chmod_private(paths.0)
+    let exe = self_exe()?
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "remote")
+    std.sys.arg(mut cmd, paths.0)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not start the remote operation")
+    }
+    let pid = std.sys.IoChild.pid(child)
+    release_remote_child(std.sys.IoChild.detach(move child))?
+    pid
+}
+
+priv fn release_remote_child(move detached: Result<u32, std.sys.IoDetachError>) -> () needs { std.sys.Process } fails { Fail } {
+    match move detached {
+        .Ok(_) => (),
+        .Err(err) => abort_remote_child(move err)?
+    }
+}
+
+priv fn abort_remote_child(move err: std.sys.IoDetachError) -> () needs { std.sys.Process } fails { Fail } {
+    std.sys.IoChild.abort(move err.child)
+    fail Fail.of("could not start the remote operation")
+}
+
+pub fn read_remote_result(path: str) -> Option<RemoteResult> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let parsed: RemoteResult = std.json.decode(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+pub fn cleanup_remote_job(id: str) needs { std.sys.Env, std.sys.Fs } {
+    match (try remote_job_paths(id)) {
+        .Ok(paths) => {
+            remove_work_file(paths.0)
+            remove_work_file(paths.1)
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn remote_session(job: RemoteJob) -> Session {
+    Session {
+        connection: job.connection.clone()
+        secret: job.secret.clone()
+        session_token: job.session_token.clone()
+    }
+}
+
+priv fn listed_folder(entries: Vec<Entry>, listings: Vec<FolderListing>, path: str) -> bool {
+    let .Some(entry) = find_listed(entries, listings, path) else { return false }
+    entry.dir
+}
+
+priv fn load_expanded(session: Session, cwd: str, entries: Vec<Entry>, expanded: Vec<str>) -> Vec<FolderListing> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pending = expanded.clone()
+    pending.sort_by { a, b =>
+        if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+    }
+    let kept: Vec<str> = []
+    let listings: Vec<FolderListing> = []
+    for path in pending {
+        let parent = parent_remote(path)
+        let parent_ready = parent == cwd || kept.contains(parent)
+        if !parent_ready || !listed_folder(entries, listings, path) { continue }
+        match (try remote_list(session, path)) {
+            .Ok(children) => {
+                kept.push(path.clone())
+                listings.push(FolderListing { path: path.clone(), entries: children })
+            }
+            .Err(_) => ()
+        }
+    }
+    listings
+}
+
+priv fn failed_remote(message: str) -> RemoteResult {
+    RemoteResult { ok: false, message: message.clone() }
+}
+
+pub fn run_remote_job(job: RemoteJob) -> RemoteResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let session = remote_session(job)
+    if job.op == "connect" {
+        let home = match (try remote_home(session)) {
+            .Ok(path) => path,
+            .Err(e) => return failed_remote(e.message)
+        }
+        let entries = match (try remote_list(session, home)) {
+            .Ok(found) => found,
+            .Err(e) => return failed_remote(e.message)
+        }
+        let listings = load_expanded(session, home, entries.clone(), job.expanded)
+        return RemoteResult { ok: true, home, entries, listings }
+    }
+    if job.op == "browse" {
+        let entries = match (try remote_list(session, job.path)) {
+            .Ok(found) => found,
+            .Err(e) => return failed_remote(e.message)
+        }
+        let listings = load_expanded(session, job.path, entries.clone(), job.expanded)
+        return RemoteResult { ok: true, home: job.path.clone(), entries, listings }
+    }
+    if job.op == "expand" {
+        let entries = match (try remote_list(session, job.path)) {
+            .Ok(found) => found,
+            .Err(e) => return failed_remote(e.message)
+        }
+        return RemoteResult { ok: true, entries }
+    }
+    let ran: Result<(), Fail> = if job.op == "mkdir" {
+        try remote_mkdir(session, job.dest)
+    } else if job.op == "delete" {
+        try remote_delete(session, job.path, job.dir)
+    } else if job.op == "rename" {
+        try remote_rename(session, job.path, job.dest, job.dir)
+    } else if job.op == "fetch" || job.op == "edit" || job.op == "preview" {
+        try remote_download(session, job.path, job.local)
+    } else {
+        .Err(Fail.of("unknown remote operation"))
+    }
+    match ran {
+        .Ok(_) => RemoteResult { ok: true },
+        .Err(e) => failed_remote(e.message)
+    }
+}
+
+pub fn run_remote_cli(job_path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(job_path) catch {
+        std.sys.IoError { .. } => return 1
+        std.Malformed { .. } => return 1
+    }
+    remove_work_file(job_path)
+    let job: RemoteJob = std.json.decode(text) catch {
+        std.json.Bad { .. } => return 1
+    }
+    let result = run_remote_job(job)
+    let ok = result.ok
+    std.sys.write_text(job.result_path, std.json.encode(result)) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    if ok { 0 } else { 1 }
+}

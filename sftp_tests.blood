@@ -28,3 +28,35 @@ test "parse_ssh_agent reads the socket and pid" {
     assert sock == "/tmp/preen-agent.sock"
     assert pid == "4242"
 }
+
+test "sftp failure detail drops the server banner" {
+    let text = """
+        Warning: Permanently added 'sftp-az.corp.benefitsme.com' (ED25519) to the list of known hosts.
+        ====================================================================
+        Welcome to the BenefitsMe Secure File Transfer Server (SFTP)
+
+        Server: winftps-ip.eastus.cloudapp.azure.com
+        Version: FileZilla Enterprise Server
+        ====================================================================
+
+        IMPORTANT USAGE REQUIREMENTS:
+
+        1. Access to this server is restricted to authorized users only. Unauthorized access is strictly prohibited.
+
+        Thank you for using our secure file transfer service.
+        AEdinborough@sftp-az.corp.benefitsme.com: Permission denied (password).
+        Connection closed
+        """
+    let detail = sftp_failure_detail(text, "")
+    assert detail == "AEdinborough@sftp-az.corp.benefitsme.com: Permission denied (password).\nConnection closed"
+}
+
+test "sftp failure detail ignores a banner with no client error" {
+    let text = "Welcome to the BenefitsMe Secure File Transfer Server (SFTP)\nThank you for using our secure file transfer service.\n"
+    assert sftp_failure_detail(text, "") == ""
+}
+
+test "sftp failure detail keeps a plain ssh error" {
+    let text = "ssh: connect to host example.com port 22: Connection refused\n"
+    assert sftp_failure_detail(text, "") == "ssh: connect to host example.com port 22: Connection refused"
+}

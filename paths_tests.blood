@@ -13,6 +13,14 @@ test "remote paths join and walk up" {
     assert display_remote_path("/media/photos/2026/") == "/media/photos/2026"
     assert display_remote_path("/") == "/"
     assert display_remote_path("/media/photos") == "/media/photos"
+    let parents = ancestor_paths("/home/admin")
+    assert parents.len() == 3
+    assert parents[0] == "/home/admin"
+    assert parents[1] == "/home"
+    assert parents[2] == "/"
+    let root = ancestor_paths("/")
+    assert root.len() == 1
+    assert root[0] == "/"
 }
 
 test "file icon specs follow folder and extension" {

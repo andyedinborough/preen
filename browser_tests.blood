@@ -1,0 +1,114 @@
+namespace preen
+
+fn browser_sample(name: str, dir: bool) -> Entry {
+    Entry { name: name.clone(), path: "/var/www/$name", dir, size: 12, modified: "Dec 30 12:05" }
+}
+
+fn sample_at(name: str, path: str, dir: bool) -> Entry {
+    Entry { name: name.clone(), path: path.clone(), dir, size: 0, modified: "" }
+}
+
+test "dot names are hidden and extensions follow Cyberduck labels" {
+    assert hidden_name(".ssh")
+    assert hidden_name(".gitignore")
+    assert !hidden_name("shop.benefitsme.com")
+    assert extension_label("docs", true) == "None"
+    assert extension_label("readme.txt", false) == "txt"
+    assert extension_label("Makefile", false) == "None"
+    assert browser_size(0, true) == "--"
+    assert browser_size(252, false) == "252 B"
+    assert browser_modified("") == "--"
+    assert short_modified("2026-08-07T21:54:12.000Z") == "2026-08-07 21:54"
+}
+
+test "browser rows hide dotfiles and expand folders in place" {
+    let entries: Vec<Entry> = [
+        browser_sample("vendor", true),
+        browser_sample(".cache", true),
+        browser_sample("readme.txt", false),
+        browser_sample("shop.benefitsme.com", true)
+    ]
+    let hidden = browser_rows(entries, [], [], false, "")
+    assert hidden.len() == 3
+    assert hidden[0].entry.name == "shop.benefitsme.com"
+    assert hidden[1].entry.name == "vendor"
+    assert hidden[2].entry.name == "readme.txt"
+    assert hidden[0].depth == 0 && !hidden[0].expanded
+
+    let kids: Vec<Entry> = [
+        sample_at("pub", "/var/www/shop.benefitsme.com/pub", true),
+        sample_at(".env", "/var/www/shop.benefitsme.com/.env", false)
+    ]
+    let listings: Vec<FolderListing> = [FolderListing {
+        path: "/var/www/shop.benefitsme.com"
+        entries: kids
+    }]
+    let opened_paths: Vec<str> = ["/var/www/shop.benefitsme.com"]
+    let opened = browser_rows(entries, listings, opened_paths, false, "")
+    assert opened.len() == 4
+    assert opened[0].expanded
+    assert opened[1].entry.name == "pub" && opened[1].depth == 1
+    assert opened[2].entry.name == "vendor"
+
+    let shown = browser_rows(entries, [], [], true, "")
+    assert shown.len() == 4
+    assert shown[0].entry.name == ".cache"
+}
+
+test "search keeps a folder when a visible child matches" {
+    let entries: Vec<Entry> = [browser_sample("shop.benefitsme.com", true), browser_sample("vendor", true)]
+    let kids: Vec<Entry> = [sample_at("pub", "/var/www/shop.benefitsme.com/pub", true)]
+    let listings: Vec<FolderListing> = [FolderListing {
+        path: "/var/www/shop.benefitsme.com"
+        entries: kids
+    }]
+    let opened_paths: Vec<str> = ["/var/www/shop.benefitsme.com"]
+    let rows = browser_rows(entries, listings, opened_paths, false, "pub")
+    assert rows.len() == 2
+    assert rows[0].entry.name == "shop.benefitsme.com"
+    assert rows[1].entry.name == "pub"
+}
+
+test "up and down move through list rows and stop at the ends" {
+    assert list_neighbor(0, .None, true) is .None
+    assert list_neighbor(3, .None, true) is .Some(i) && i == 0
+    assert list_neighbor(3, .None, false) is .Some(i) && i == 2
+    assert list_neighbor(3, .Some(0), true) is .Some(i) && i == 1
+    assert list_neighbor(3, .Some(1), false) is .Some(i) && i == 0
+    assert list_neighbor(3, .Some(2), true) is .Some(i) && i == 2
+    assert list_neighbor(3, .Some(0), false) is .Some(i) && i == 0
+    let rows = browser_rows([browser_sample("readme.txt", false), browser_sample("vendor", true)], [], [], false, "")
+    assert row_index(rows, "/var/www/vendor") is .Some(i) && i == 0
+    assert row_index(rows, "/var/www/readme.txt") is .Some(i) && i == 1
+    assert row_index(rows, "") is .None
+}
+
+test "right arrow can move from an expanded folder onto its first child" {
+    let entries: Vec<Entry> = [browser_sample("shop.benefitsme.com", true)]
+    let kids: Vec<Entry> = [sample_at("pub", "/var/www/shop.benefitsme.com/pub", true)]
+    let listings: Vec<FolderListing> = [FolderListing { path: "/var/www/shop.benefitsme.com", entries: kids }]
+    let expanded: Vec<str> = ["/var/www/shop.benefitsme.com"]
+    let rows = browser_rows(entries, listings, expanded, false, "")
+    let child = child_row_path(rows, "/var/www/shop.benefitsme.com")
+    assert child is .Some(path) && path == "/var/www/shop.benefitsme.com/pub"
+    assert child_row_path(browser_rows([browser_sample("readme.txt", false)], [], [], false, ""), "/var/www/readme.txt") is .None
+}
+
+test "collapsing a folder drops its nested expansion" {
+    let paths: Vec<str> = ["/var/www/shop", "/var/www/shop/pub", "/var/www/vendor"]
+    let expanded = collapse_paths(paths, "/var/www/shop")
+    assert expanded.len() == 1
+    assert expanded[0] == "/var/www/vendor"
+    let stored: Vec<FolderListing> = [
+        FolderListing { path: "/var/www/shop", entries: [] },
+        FolderListing { path: "/var/www/shop/pub", entries: [] },
+        FolderListing { path: "/var/www/vendor", entries: [] }
+    ]
+    let listings = drop_listings(stored, "/var/www/shop")
+    assert listings.len() == 1
+    assert listings[0].path == "/var/www/vendor"
+    let nested: Vec<Entry> = [sample_at("pub", "/var/www/shop/pub", true)]
+    let found_in: Vec<FolderListing> = [FolderListing { path: "/var/www/shop", entries: nested }]
+    let found = find_listed([], found_in, "/var/www/shop/pub")
+    assert found is .Some(entry) && entry.name == "pub"
+}

@@ -1,0 +1,42 @@
+namespace preen
+
+test "macOS highlight color is available to the app" {
+    provide { DragSys } {
+        let rgb = DragSys.highlight_rgb()
+        assert rgb != 0
+        assert rgb != 0xdc2626
+    }
+}
+
+test "nul drop bytes split into local paths" {
+    let raw: Vec<u8> = std.bytes.of_str("/tmp/a.txt")
+    raw.push(0)
+    for b in std.bytes.of_str("/tmp/folder") { raw.push(b) }
+    raw.push(0)
+    let paths = split_nul_paths(raw)?
+    assert paths.len() == 2
+    assert paths[0] == "/tmp/a.txt"
+    assert paths[1] == "/tmp/folder"
+}
+
+test "drag items encode one remote row per line group" {
+    let items: Vec<DragItem> = [
+        DragItem { name: "notes.txt", remote: "/home/admin/notes.txt", dir: false },
+        DragItem { name: "logs", remote: "/home/admin/logs", dir: true },
+    ]
+    let text = encode_drag_items(items)
+    assert text == "2\nnotes.txt\n/home/admin/notes.txt\n0\nlogs\n/home/admin/logs\n1\n"
+}
+
+test "promise records parse destination and remote path" {
+    let parsed = parse_drag_promise("7\n/Users/andy/Desktop/notes.txt\n/home/admin/notes.txt\nnotes.txt\n0\n")
+    let .Some(promise) = parsed else {
+        assert false
+        return
+    }
+    assert promise.id == 7
+    assert promise.dest == "/Users/andy/Desktop/notes.txt"
+    assert promise.remote == "/home/admin/notes.txt"
+    assert promise.name == "notes.txt"
+    assert !promise.dir
+}

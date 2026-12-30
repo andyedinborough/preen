@@ -13,6 +13,8 @@ It keeps one list of connection history, browses remote folders with native file
 - Expired AWS login sessions ask to confirm, then run `aws login` for the selected profile
 - One connection history list, with edit and remove for each saved connection
 - Transfer queue with stop, resume, and clear completed
+- Folder tree with Filename, Size, Modified, and Extension columns
+- Dotfiles stay hidden until Hidden Files is turned on
 - Native file and folder icons
 - Right-click menu to open, edit, download, rename, delete, and inspect files
 - Spacebar Quick Look preview for the selected file
@@ -30,10 +32,20 @@ On Windows, install the OpenSSH Client optional feature so `sftp` is available.
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood test
-blood build --release -o preen
-sh scripts/package-macos.sh
+sh scripts/package.sh
 open dist/Preen.app
 ```
+
+`scripts/package.sh` builds a release binary, writes `dist/Preen.app`, and zips it to `dist/preen-macos-arm64.zip`.
+
+Install that bundle for the current user:
+
+```sh
+sh scripts/install.sh
+open ~/Applications/Preen.app
+```
+
+`scripts/install.sh` packages the app if `dist/Preen.app` is missing, quits a running Preen, and copies the bundle to `~/Applications/Preen.app`. Pass another folder to install somewhere else, such as `/Applications`.
 
 The Mac app bundle uses the Preen icon. On Windows, `blood build` embeds that icon in `preen.exe`.
 

@@ -1,0 +1,53 @@
+namespace preen
+
+test "remote result keeps a listing and a failure message" {
+    let entries: Vec<Entry> = []
+    entries.push(Entry { name: "docs", path: "/docs", dir: true })
+    let listings: Vec<FolderListing> = []
+    listings.push(FolderListing { path: "/docs", entries: entries.clone() })
+    let result = RemoteResult { ok: true, home: "/", entries, listings }
+    let decoded: RemoteResult = std.json.decode(std.json.encode(result))?
+    assert decoded.ok
+    assert decoded.home == "/"
+    assert decoded.entries.len() == 1
+    assert decoded.listings.len() == 1
+    assert decoded.listings[0].path == "/docs"
+    let failed = RemoteResult { ok: false, message: "Permission denied" }
+    let again: RemoteResult = std.json.decode(std.json.encode(failed))?
+    assert !again.ok
+    assert again.message == "Permission denied"
+}
+
+test "unknown remote operation fails without contacting a server" {
+    provide { std.sys.Host } {
+        let job = RemoteJob {
+            id: "r1"
+            op: "nope"
+            connection: Connection { id: "sftp://example", protocol: "sftp", host: "example" }
+            secret: ""
+            result_path: ""
+        }
+        let result = run_remote_job(job)
+        assert !result.ok
+        assert result.message == "unknown remote operation"
+    }
+}
+
+test "preview and edit are download operations" {
+    provide { std.sys.Host } {
+        for op in ["fetch", "edit", "preview"] {
+            let job = RemoteJob {
+                id: "r1"
+                op: op.clone()
+                connection: Connection { id: "sftp://example", protocol: "sftp", host: "example.invalid", identity: "/tmp/preen-missing-key-for-test" }
+                secret: ""
+                path: "/file.txt"
+                local: "/tmp/preen-missing-download"
+                result_path: ""
+            }
+            let result = run_remote_job(job)
+            assert !result.ok
+            assert result.message != "unknown remote operation"
+        }
+    }
+}

@@ -8,6 +8,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Stdio } {
     if args[0] == "transfer" && args.len() >= 2 {
         return run_transfer_cli(args[1].clone())
     }
+    if args[0] == "remote" && args.len() >= 2 {
+        return run_remote_cli(args[1].clone())
+    }
     if args[0] == "history" {
         match (try restore_history()) {
             .Ok(h) => {
@@ -106,11 +109,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Stdio } {
             }
         }
     }
-    write_line("usage: preen [history | profiles | transfer JOB | sftp-ls HOST PORT USER [PATH] | s3-ls ACCESS REGION [ENDPOINT] [PATH] | s3-ls-profile PROFILE [PATH]]") ?? return 1
+    write_line("usage: preen [history | profiles | transfer JOB | remote JOB | sftp-ls HOST PORT USER [PATH] | s3-ls ACCESS REGION [ENDPOINT] [PATH] | s3-ls-profile PROFILE [PATH]]") ?? return 1
     1
 }
 
-priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host } {
+priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, DragSys } {
     let state = App.fresh()
     ui.app.run("Preen", 1080.0, 720.0, state, { s, mut v => App.draw(s, mut v) }, { mut s, move msg, mut cmds => App.update(mut s, move msg, mut cmds) })
 }
@@ -123,7 +126,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 return run_cli(args)
             }
         }
-        provide { ui.WindowHost, ui.desktop.CredentialHost.Memory, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        provide { ui.WindowHost, ui.desktop.CredentialHost.Memory, ui.desktop.DesktopSys, ui.desktop.Host.Live, DragSys } {
             return run_gui()
         }
     }
@@ -132,7 +135,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return run_cli(args)
         }
     }
-    provide { ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live, DragSys } {
         run_gui()
     }
 }

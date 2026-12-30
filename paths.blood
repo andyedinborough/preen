@@ -120,6 +120,19 @@ pub fn parent_remote(path: str) -> str {
     }
 }
 
+/// Current folder first, then each parent up to `/`.
+pub fn ancestor_paths(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = if path.len() == 0 { "/" } else { display_remote_path(path) }
+    out.push(start.clone())
+    let walk = start
+    while walk != "/" {
+        walk = parent_remote(walk)
+        out.push(walk.clone())
+    }
+    out
+}
+
 /// Native file-icon spec for a remote name: `"folder"`, an extension, or empty for a generic file.
 pub fn file_icon_spec(name: str, dir: bool) -> str {
     if dir { return "folder" }

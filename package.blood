@@ -12,4 +12,20 @@ Package {
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "xml", source: .Blood }
     ]
+    ffi: Ffi {
+        symbols: ["preen_drag_*", "preen_highlight_rgb"]
+        macos: Link {
+            c_sources: ["mac/file_drag.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "UniformTypeIdentifiers"]
+        }
+        linux: Link {
+            c_sources: ["mac/file_drag_stub.c"]
+            c_flags: ["-std=c11"]
+        }
+        windows: Link {
+            c_sources: ["mac/file_drag_stub.c"]
+            c_flags: ["-std=c11"]
+        }
+    }
 }

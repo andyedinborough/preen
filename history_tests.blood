@@ -22,6 +22,28 @@ test "remember keeps one list and moves the latest connection first" {
     assert h.connections[1].id == "b"
 }
 
+test "a copied connection gets its own id and a copy nickname" {
+    let h = History {}
+    let original = sample("sftp://andy@example.test:22", 10)
+    History.remember(mut h, original.clone())
+    let copy_id = History.free_copy_id(h, original.id)
+    assert copy_id != original.id
+    assert History.find(h, copy_id) is .None
+    assert Connection.copy_label(original) == "sftp://andy@example.test:22 copy"
+    assert Connection.canonical_id(original) == "sftp://andy@example.test:22"
+    let named = Connection { id: "named", protocol: "sftp", nickname: "studio", host: "example.test", username: "andy" }
+    assert Connection.copy_label(named) == "studio copy"
+    let copy = original.clone()
+    copy.id = copy_id.clone()
+    copy.nickname = Connection.copy_label(original)
+    History.remember(mut h, copy)
+    assert h.connections.len() == 2
+    assert History.find(h, "sftp://andy@example.test:22") is .Some(_)
+    let next = History.free_copy_id(h, "sftp://andy@example.test:22")
+    assert next != copy_id
+    assert History.find(h, next) is .None
+}
+
 test "forget removes only the named connection" {
     let h = History {}
     History.remember(mut h, sample("a", 10))

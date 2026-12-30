@@ -21,15 +21,42 @@ test "folder menu skips edit and empty space offers folder actions" {
     assert browser_menu_id(empty, 2) == "refresh"
 }
 
-test "connection menu offers connect, edit, and remove" {
+test "path menu lists the current folder and its parents" {
+    let entries = path_menu_entries("/home/admin")
+    assert browser_menu_id(entries, 0) == "/home/admin"
+    assert browser_menu_id(entries, 1) == "/home"
+    assert browser_menu_id(entries, 2) == "/"
+}
+
+test "header menu toggles hidden files" {
+    let hidden = header_menu_entries(false)
+    assert browser_menu_id(hidden, 0) == "hidden"
+    let shown = header_menu_entries(true)
+    assert browser_menu_id(shown, 0) == "hidden"
+}
+
+test "connection menu offers connect, edit, duplicate, and remove" {
     let entries = connection_menu_entries()
     assert browser_menu_id(entries, 0) == "connect"
     assert browser_menu_id(entries, 1) == "edit"
-    assert browser_menu_id(entries, 3) == "remove"
+    assert browser_menu_id(entries, 2) == "duplicate"
+    assert browser_menu_id(entries, 4) == "remove"
 }
 
 test "edit watch notices a save by time or size" {
     assert !edit_changed(10, 4, 10, 4)
     assert edit_changed(10, 4, 11, 4)
     assert edit_changed(10, 4, 10, 8)
+}
+
+test "menu opens on its anchor and stays inside the window" {
+    let entries = path_menu_entries("/home/admin")
+    assert menu_height(entries) == 8.0 + 28.0 + 28.0 + 28.0
+    let (x, y) = menu_origin(120.0, 80.0, 280.0, 92.0, 1080.0, 720.0, false)
+    assert x == 120.0
+    assert y == 80.0
+    let (right, _) = menu_origin(1060.0, 80.0, 200.0, 40.0, 1080.0, 720.0, true)
+    assert right == 860.0
+    let (_, flipped) = menu_origin(40.0, 700.0, 200.0, 120.0, 1080.0, 720.0, false)
+    assert flipped == 580.0
 }

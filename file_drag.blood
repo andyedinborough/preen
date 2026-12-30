@@ -1,0 +1,126 @@
+namespace preen
+
+pub extern service DragSys {
+    fn install() -> i32 = "preen_drag_install"
+    fn set_accept(accept: i32) = "preen_drag_set_accept"
+    fn hovering() -> i32 = "preen_drag_hovering"
+    fn take_drop(mut out: [u8]) -> i32 = "preen_drag_take_drop"
+    fn begin(payload: [u8]) -> i32 = "preen_drag_begin"
+    fn take_promise(mut out: [u8]) -> i32 = "preen_drag_take_promise"
+    fn finish(promise_id: u64, ok: i32) -> i32 = "preen_drag_finish"
+    fn highlight_rgb() -> u32 = "preen_highlight_rgb"
+}
+
+@derive(Eq)
+pub struct DragItem {
+    pub name: str
+    pub remote: str
+    pub dir: bool
+}
+
+@derive(Eq)
+pub struct DragPromise {
+    pub id: u64
+    pub dest: str
+    pub remote: str
+    pub name: str
+    pub dir: bool
+}
+
+@derive(Eq)
+pub struct DragLink {
+    pub promise_id: u64
+    pub transfer_id: str
+}
+
+priv const DRAG_BUF: u64 = 1048576
+
+pub fn split_nul_paths(bytes: [u8]) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            if i > start {
+                let piece = std.bytes.to_str(bytes[start..i])?
+                if piece.len() > 0 { out.push(piece) }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if bytes.len() > start {
+        let piece = std.bytes.to_str(bytes[start..bytes.len()])?
+        if piece.len() > 0 { out.push(piece) }
+    }
+    out
+}
+
+pub fn encode_drag_items(items: Vec<DragItem>) -> str {
+    let out = "${items.len()}"
+    for item in items {
+        if item.name.contains("\n") || item.remote.contains("\n") { return "" }
+        let flag = if item.dir { "1" } else { "0" }
+        out.push("\n${item.name}\n${item.remote}\n$flag")
+    }
+    out.push("\n")
+    out
+}
+
+pub fn parse_drag_promise(text: str) -> Option<DragPromise> {
+    let lines = text.lines()
+    if lines.len() < 5 { return .None }
+    let id = std.num.parse_u64(lines[0].clone()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let dest = lines[1].clone()
+    let remote = lines[2].clone()
+    let name = lines[3].clone()
+    if dest.len() == 0 || remote.len() == 0 || name.len() == 0 { return .None }
+    .Some(DragPromise { id, dest, remote, name, dir: lines[4] == "1" })
+}
+
+priv fn take_native(kind: str) -> Vec<u8> needs { DragSys } {
+    let buf = Vec.filled<u8>(DRAG_BUF, 0)
+    let n = if kind == "drop" { DragSys.take_drop(mut buf) } else { DragSys.take_promise(mut buf) }
+    if n <= 0 { return [] }
+    buf.slice(0, n.to_u64())
+}
+
+pub fn drag_install() needs { DragSys } {
+    let _ = DragSys.install()
+}
+
+pub fn drag_set_accept(accept: bool) needs { DragSys } {
+    DragSys.set_accept(if accept { 1 } else { 0 })
+}
+
+pub fn drag_hovering() -> bool needs { DragSys } {
+    DragSys.hovering() != 0
+}
+
+pub fn drag_take_drop() -> Vec<str> needs { DragSys } {
+    split_nul_paths(take_native("drop")) catch {
+        std.Malformed { .. } => []
+    }
+}
+
+pub fn drag_begin(items: Vec<DragItem>) -> bool needs { DragSys } {
+    let payload = encode_drag_items(items)
+    if payload.len() == 0 { return false }
+    DragSys.begin(std.bytes.of_str(payload)) != 0
+}
+
+pub fn drag_take_promise() -> Option<DragPromise> needs { DragSys } {
+    let bytes = take_native("promise")
+    if bytes.len() == 0 { return .None }
+    let text = std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    parse_drag_promise(text)
+}
+
+pub fn drag_finish(promise_id: u64, ok: bool) needs { DragSys } {
+    let _ = DragSys.finish(promise_id, if ok { 1 } else { 0 })
+}
