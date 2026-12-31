@@ -11,15 +11,44 @@ fn sample(move id: str, used: i64) -> Connection {
     }
 }
 
-test "remember keeps one list and moves the latest connection first" {
+test "remember keeps one list and updates the saved connection" {
     let h = History {}
     History.remember(mut h, sample("a", 10))
     History.remember(mut h, sample("b", 20))
     History.remember(mut h, sample("a", 30))
     assert h.connections.len() == 2
-    assert h.connections[0].id == "a"
-    assert h.connections[0].last_used_ns == 30
-    assert h.connections[1].id == "b"
+    let .Some(found) = History.find(h, "a") else {
+        assert false
+        return
+    }
+    assert found.last_used_ns == 30
+    assert History.find(h, "b") is .Some(_)
+}
+
+test "connections sort by name, and a column click can reverse that" {
+    let rows: Vec<Connection> = []
+    rows.push(Connection { id: "b", protocol: "sftp", nickname: "beta", host: "b.test", username: "andy", path: "/z", last_used_ns: 30 })
+    rows.push(Connection { id: "a", protocol: "s3", nickname: "Alpha", host: "", username: "", path: "/a", last_used_ns: 10 })
+    rows.push(Connection { id: "c", protocol: "sftp", nickname: "beta", host: "c.test", username: "andy", path: "", last_used_ns: 20 })
+    let by_name = History.sorted(rows.clone(), "name", false)
+    assert by_name[0].id == "a"
+    assert by_name[1].id == "b"
+    assert by_name[2].id == "c"
+    let by_name_desc = History.sorted(rows.clone(), "name", true)
+    assert by_name_desc[0].id == "c"
+    assert by_name_desc[1].id == "b"
+    assert by_name_desc[2].id == "a"
+    let by_protocol = History.sorted(rows.clone(), "protocol", false)
+    assert by_protocol[0].id == "a"
+    assert by_protocol[1].protocol == "sftp"
+    let by_path = History.sorted(rows.clone(), "path", false)
+    assert by_path[0].id == "c"
+    assert by_path[1].id == "a"
+    assert by_path[2].id == "b"
+    let by_location = History.sorted(rows, "location", false)
+    assert by_location[0].id == "a"
+    assert by_location[1].id == "b"
+    assert by_location[2].id == "c"
 }
 
 test "a copied connection gets its own id and a copy nickname" {

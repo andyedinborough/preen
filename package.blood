@@ -13,18 +13,18 @@ Package {
         Dep { name: "xml", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["preen_drag_*", "preen_highlight_rgb"]
+        symbols: ["preen_drag_*", "preen_highlight_rgb", "preen_menu_*"]
         macos: Link {
-            c_sources: ["mac/file_drag.m"]
+            c_sources: ["src/mac/file_drag.m", "src/mac/app_menu.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "Foundation", "UniformTypeIdentifiers"]
         }
         linux: Link {
-            c_sources: ["mac/file_drag_stub.c"]
+            c_sources: ["src/mac/file_drag_stub.c"]
             c_flags: ["-std=c11"]
         }
         windows: Link {
-            c_sources: ["mac/file_drag_stub.c"]
+            c_sources: ["src/mac/file_drag_stub.c"]
             c_flags: ["-std=c11"]
         }
     }

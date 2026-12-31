@@ -38,7 +38,7 @@ pub struct Connection {
     pub last_used_ns: i64 = 0
 }
 
-/// The single connection list. Newest use is first.
+/// The single connection list. The home screen sorts it for display.
 @derive(std.Json, Eq)
 pub struct History {
     pub connections: Vec<Connection> = []
@@ -123,7 +123,6 @@ pub fn History.remember(mut h: History, move c: Connection) {
     }
     h.connections = kept
     h.connections.push(move c)
-    History.sort_recent(mut h)
 }
 
 pub fn History.forget(mut h: History, id: str) {
@@ -142,19 +141,47 @@ pub fn History.revise(mut h: History, old_id: str, move c: Connection) {
     }
     h.connections = kept
     h.connections.push(move c)
-    History.sort_recent(mut h)
 }
 
-pub fn History.sort_recent(mut h: History) {
-    h.connections.sort_by { a, b =>
-        if a.last_used_ns > b.last_used_ns {
-            .Less
-        } else if a.last_used_ns < b.last_used_ns {
-            .Greater
-        } else {
-            .Equal
+priv fn history_text_order(left: str, right: str) -> Ordering {
+    if left < right {
+        .Less
+    } else if left > right {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn history_sort_value(c: Connection, column: str) -> str {
+    if column == "protocol" { return std.text.ascii_lower_str(c.protocol) }
+    if column == "location" { return std.text.ascii_lower_str(Connection.subtitle(c)) }
+    if column == "path" { return std.text.ascii_lower_str(c.path) }
+    std.text.ascii_lower_str(Connection.title(c))
+}
+
+/// Order connections by a home-screen column. A reversed sort also reverses ties.
+pub fn History.sorted(move rows: Vec<Connection>, column: str, desc: bool) -> Vec<Connection> {
+    rows.sort_by { a, b =>
+        let primary = history_text_order(history_sort_value(a, column), history_sort_value(b, column))
+        match primary {
+            .Equal => {
+                let by_name = history_text_order(std.text.ascii_lower_str(Connection.title(a)), std.text.ascii_lower_str(Connection.title(b)))
+                let tie = match by_name {
+                    .Equal => history_text_order(a.id, b.id)
+                    _ => by_name
+                }
+                match tie {
+                    .Less => if desc { .Greater } else { .Less }
+                    .Greater => if desc { .Less } else { .Greater }
+                    .Equal => .Equal
+                }
+            }
+            .Less => if desc { .Greater } else { .Less }
+            .Greater => if desc { .Less } else { .Greater }
         }
     }
+    rows
 }
 
 pub fn History.matches(c: Connection, query: str) -> bool {

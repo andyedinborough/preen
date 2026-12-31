@@ -87,6 +87,8 @@ pub enum Msg {
     CollapseSelected
     SelectUp
     SelectDown
+    OpenSelected
+    SortHistory(str)
 }
 
 pub struct App {
@@ -130,6 +132,8 @@ pub struct App {
     pub nav_forward: Vec<str> = []
     pub selected: str = ""
     pub history_selected: str = ""
+    pub history_sort: str = "name"
+    pub history_sort_desc: bool = false
     pub queue: Queue = Queue {}
     pub transfer_selected: str = ""
     pub worker_pid: u32 = 0
@@ -326,6 +330,13 @@ priv fn show_count(mut app: App) {
     App.ok(mut app, "$shown items")
 }
 
+priv fn open_selected(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if opening_connection(app) { return }
+    if !(app.screen is .Browse) { return }
+    let .Some(entry) = selected_entry(app) else { return }
+    open_remote_entry(mut app, entry)
+}
+
 priv fn expand_selected(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !(app.screen is .Browse) { return }
     let .Some(entry) = selected_entry(app) else { return }
@@ -356,7 +367,7 @@ priv fn move_selection(mut app: App, down: bool) {
         return
     }
     if app.screen is .Home {
-        let rows = History.filtered(app.history, app.query)
+        let rows = history_rows(app)
         if list_neighbor(rows.len(), history_index(rows, app.history_selected), down) is .Some(i) {
             app.history_selected = rows[i].id.clone()
         }
@@ -989,6 +1000,10 @@ priv fn visible_rows(app: App) -> Vec<BrowserRow> {
     browser_rows(app.entries, app.listings, app.expanded, app.show_hidden, app.file_query)
 }
 
+priv fn folder_listing_pending(app: App) -> bool {
+    remote_busy(app) && app.remote_op == "browse"
+}
+
 priv fn format_size(size: u64, dir: bool) -> str {
     browser_size(size, dir)
 }
@@ -1223,25 +1238,99 @@ priv fn poll_remote(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     }
 }
 
-priv fn pump_queue(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, DragSys } {
+priv fn pump_queue(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.Host, DragSys, MenuSys } {
     poll_remote(mut app)
     poll_worker(mut app)
     poll_edits(mut app)
     poll_file_drag(mut app)
+    poll_app_menu(mut app)
     settle_drag_links(mut app)
     start_next_transfer(mut app)
     let busy = work_busy(app) || app.edits.len() > 0 || app.drag_links.len() > 0
     let watching = app.screen is .Browse && app.session is .Some(_)
-    if busy || watching {
-        let wait = if watching && !busy { 100 } else { 250 }
-        ui.Cmds.after(mut cmds, std.time.millis(wait), .Pump)
-        app.pump_armed = true
-    } else {
-        app.pump_armed = false
-        if app.screen is .Browse && app.session is .Some(_) && app.error.len() == 0 {
-            // keep the last transfer status
+    // Keep a slow pump on the history screen so a Preen menu click is noticed.
+    let wait = if watching && !busy { 100 } else { 250 }
+    ui.Cmds.after(mut cmds, std.time.millis(wait), .Pump)
+    app.pump_armed = true
+}
+
+priv fn poll_app_menu(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host, MenuSys } {
+    menu_install()
+    if menu_take_import() { import_cyberduck_hosts(mut app) }
+}
+
+priv fn import_cyberduck_hosts(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let scan = match (try scan_cyberduck_bookmarks()) {
+        .Ok(found) => found,
+        .Err(e) => {
+            App.fail(mut app, e.message)
+            return
         }
     }
+    let chosen = if scan.connections.len() > 0 || scan.skipped > 0 {
+        scan
+    } else {
+        pick_cyberduck_bookmarks(move scan)
+    }
+    if chosen.connections.len() == 0 && chosen.skipped == 0 && chosen.unreadable == 0 {
+        if chosen.denied {
+            App.fail(mut app, "Could not read Cyberduck bookmarks")
+        } else {
+            App.fail(mut app, "Cyberduck bookmarks were not found")
+        }
+        return
+    }
+    if chosen.connections.len() == 0 && chosen.unreadable > 0 && chosen.skipped == 0 {
+        App.fail(mut app, "Could not read Cyberduck bookmarks")
+        return
+    }
+    let result = remember_imported(mut app.history, chosen.connections)
+    if result.imported > 0 {
+        persist_history(app.history) catch {
+            e => {
+                App.fail(mut app, e.message)
+                return
+            }
+        }
+    }
+    App.ok(mut app, import_message(result.imported, result.already, chosen.skipped))
+}
+
+priv fn pick_cyberduck_bookmarks(move scan: DuckScan) -> DuckScan needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
+    let directory = cyberduck_picker_dir()
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        title: .Some("Import Hosts from Cyberduck")
+        prompt: .Some("Import")
+        directory
+        can_choose_files: true
+        can_choose_directories: true
+        allows_multiple: true
+        allowed_extensions: ["duck"]
+    }) ?? .None
+    if picked is .Some(paths) && paths.len() > 0 {
+        return scan_duck_paths(paths)
+    }
+    scan
+}
+
+priv fn cyberduck_picker_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = match (try cyberduck_bookmark_dirs()) {
+        .Ok(found) => found,
+        .Err(_) => [],
+    }
+    for dir in dirs {
+        let present = std.sys.Fs.exists(dir) catch {
+            std.sys.IoError { .. } => false
+        }
+        if present { return .Some(dir.clone()) }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.len() == 0 { continue }
+        let parent_present = std.sys.Fs.exists(parent) catch {
+            std.sys.IoError { .. } => false
+        }
+        if parent_present { return .Some(parent) }
+    }
+    .None
 }
 
 priv fn stop_selected_transfer(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -1667,7 +1756,7 @@ priv fn profile_labels(app: App) -> Vec<str> {
     labels
 }
 
-pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost, ui.desktop.Host, DragSys } {
+pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost, ui.desktop.Host, DragSys, MenuSys } {
     match move msg {
         .Query(v) => app.query = v,
         .FileQuery(v) => app.file_query = v,
@@ -1783,6 +1872,14 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .SelectHistory(id) => {
             if !opening_connection(app) { app.history_selected = id }
         }
+        .SortHistory(column) => {
+            if app.history_sort == column {
+                app.history_sort_desc = !app.history_sort_desc
+            } else {
+                app.history_sort = column
+                app.history_sort_desc = false
+            }
+        }
         .ConfirmForget => {
             let id = app.forget_id.clone()
             app.forget_open = false
@@ -1817,6 +1914,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .SelectDown => {
             if !opening_connection(app) { move_selection(mut app, true) }
         }
+        .OpenSelected => open_selected(mut app),
         .ToggleHidden => {
             app.show_hidden = !app.show_hidden
             show_count(mut app)
@@ -2319,8 +2417,9 @@ priv fn draw_status(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn App.draw(app: App, mut v: ui.View<Msg>) needs { DragSys } {
+pub fn App.draw(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
     drag_install()
+    menu_install()
     let t = ui.Theme.light()
     let root = v.style(ui.Style { bg: .Some(t.bg) })
     v.stack("shell", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
@@ -2346,13 +2445,16 @@ pub fn App.draw(app: App, mut v: ui.View<Msg>) needs { DragSys } {
                 v.key(ui.KeyIn.Space, ui.Mods {}, .Preview)
                 v.key(ui.KeyIn.Right, ui.Mods {}, .ExpandSelected)
                 v.key(ui.KeyIn.Left, ui.Mods {}, .CollapseSelected)
+                v.key(ui.KeyIn.Down, ui.Mods { cmd: true }, .OpenSelected)
             }
         }
     }
     let view_w = app.view_w
     let view_h = app.view_h
     v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
-        if ev.rect.w != view_w || ev.rect.h != view_h {
+        if menu_import_pending() {
+            .Send(.Pump)
+        } else if ev.rect.w != view_w || ev.rect.h != view_h {
             .Send(.ViewSize(ev.rect.w, ev.rect.h))
         } else {
             .Pass
@@ -2529,8 +2631,36 @@ priv fn header_cell(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing)
     clip_cell(mut v, key, label, width, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0) }))
 }
 
+priv fn history_rows(app: App) -> Vec<Connection> {
+    History.sorted(History.filtered(app.history, app.query), app.history_sort, app.history_sort_desc)
+}
+
+priv fn history_header_label(app: App, label: str, column: str) -> str {
+    if app.history_sort != column { return label.clone() }
+    if app.history_sort_desc { "$label ↓" } else { "$label ↑" }
+}
+
+priv fn history_header(app: App, mut v: ui.View<Msg>, key: str, label: str, column: str, width: ui.Sizing) {
+    header_cell(mut v, key, history_header_label(app, label, column), width)
+    if !opening_connection(app) { v.on_click(Msg.SortHistory(column.clone())) }
+}
+
 priv fn file_icon_size() -> ui.Size {
     ui.Size { w: 16.0, h: 16.0 }
+}
+
+priv fn connection_symbol(protocol: str) -> str {
+    if protocol == "s3" {
+        "cloud"
+    } else if protocol == "sftp" {
+        "server.rack"
+    } else {
+        "link"
+    }
+}
+
+priv fn draw_connection_icon(mut v: ui.View<Msg>, protocol: str, color: ui.Color) {
+    v.icon("kind", connection_symbol(protocol), file_icon_size(), ui.IconSpec { kind: .Symbol, weight: 1u8, tint: .Color { color } })
 }
 
 priv fn draw_file_icon(mut v: ui.View<Msg>, key: str, name: str, dir: bool) {
@@ -2555,14 +2685,17 @@ priv fn draw_home(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     v.col("history-list", ui.Box { h: .Fill, style: fade }) { mut v =>
         let head = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(12.0, 6.0) })
         v.row("hist-head", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
-            header_cell(mut v, "h-name", "Name", .Fill)
-            header_cell(mut v, "h-proto", "Protocol", .Fixed { pt: 80.0 })
-            header_cell(mut v, "h-loc", "Location", .Fixed { pt: 260.0 })
-            header_cell(mut v, "h-path", "Path", .Fixed { pt: 140.0 })
+            v.row("h-name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.spacer("h-name-icon", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 })
+                history_header(app, mut v, "h-name-label", "Name", "name", .Fill)
+            }
+            history_header(app, mut v, "h-proto", "Protocol", "protocol", .Fixed { pt: 80.0 })
+            history_header(app, mut v, "h-loc", "Location", "location", .Fixed { pt: 260.0 })
+            history_header(app, mut v, "h-path", "Path", "path", .Fixed { pt: 140.0 })
             header_cell(mut v, "h-act", "", .Fixed { pt: 36.0 })
         }
         ui.kit.divider_h(mut v, "hist-div", .Light)
-        let rows = History.filtered(app.history, app.query)
+        let rows = history_rows(app)
         v.scroll("history", ui.Box { h: .Fill }) { mut v =>
             if rows.len() == 0 {
                 ui.kit.empty_state(mut v, "empty-hist", "", "No connections yet", "Open a connection to add it to this history.", "Open Connection", .Light, .Some(.OpenConnect))
@@ -2582,7 +2715,10 @@ priv fn draw_home(app: App, mut v: ui.View<Msg>) needs { DragSys } {
                 let name_color = if selected { select_fg } else { t.text }
                 let meta_color = if selected { select_fg } else { t.muted }
                 v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(row_bg), pad: ui.Insets.xy(12.0, 4.0) }) }) { mut v =>
-                    clip_cell(mut v, "name", Connection.title(c.clone()), .Fill, v.style(ui.Style { color: .Some(name_color) }))
+                    v.row("name", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                        draw_connection_icon(mut v, c.protocol.clone(), name_color)
+                        clip_cell(mut v, "name-text", Connection.title(c.clone()), .Fill, v.style(ui.Style { color: .Some(name_color) }))
+                    }
                     clip_cell(mut v, "proto", c.protocol.clone(), .Fixed { pt: 80.0 }, v.style(ui.Style { color: .Some(meta_color) }))
                     clip_cell(mut v, "loc", Connection.subtitle(c.clone()), .Fixed { pt: 260.0 }, v.style(ui.Style { color: .Some(meta_color) }))
                     let path = if c.path.len() == 0 { "—" } else { display_remote_path(c.path) }
@@ -2757,8 +2893,10 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     v.col("files-pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.scroll("files", ui.Box { h: .Fill }) { mut v =>
             if rows.len() == 0 {
-                let empty = if app.file_query.trim().len() > 0 { "No matching files" } else { "This folder is empty" }
-                v.text("empty-files", empty, v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.all(16.0) }))
+                if !folder_listing_pending(app) {
+                    let empty = if app.file_query.trim().len() > 0 { "No matching files" } else { "This folder is empty" }
+                    v.text("empty-files", empty, v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.all(16.0) }))
+                }
                 attach_file_context(mut v, "")
             }
             for i in 0..rows.len() {

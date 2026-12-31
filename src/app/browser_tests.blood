@@ -112,3 +112,18 @@ test "collapsing a folder drops its nested expansion" {
     let found = find_listed([], found_in, "/var/www/shop/pub")
     assert found is .Some(entry) && entry.name == "pub"
 }
+
+test "empty folder text waits until the listing returns" {
+    let waiting = App { remote_id: "r0", remote_op: "browse" }
+    assert folder_listing_pending(waiting)
+    let ready = App {}
+    assert !folder_listing_pending(ready)
+    let other = App { remote_id: "r1", remote_op: "expand" }
+    assert !folder_listing_pending(other)
+}
+
+test "connection icons distinguish sftp and s3" {
+    assert connection_symbol("sftp") == "server.rack"
+    assert connection_symbol("s3") == "cloud"
+    assert connection_symbol("ftp") == "link"
+}

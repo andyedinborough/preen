@@ -113,7 +113,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Stdio } {
     1
 }
 
-priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, DragSys } {
+priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, DragSys, MenuSys } {
     let state = App.fresh()
     ui.app.run("Preen", 1080.0, 720.0, state, { s, mut v => App.draw(s, mut v) }, { mut s, move msg, mut cmds => App.update(mut s, move msg, mut cmds) })
 }
@@ -126,7 +126,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 return run_cli(args)
             }
         }
-        provide { ui.WindowHost, ui.desktop.CredentialHost.Memory, ui.desktop.DesktopSys, ui.desktop.Host.Live, DragSys } {
+        provide { ui.WindowHost, ui.desktop.CredentialHost.Memory, ui.desktop.DesktopSys, ui.desktop.Host.Live, DragSys, MenuSys } {
             return run_gui()
         }
     }
@@ -135,7 +135,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return run_cli(args)
         }
     }
-    provide { ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live, DragSys } {
+    provide { ui.WindowHost, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live, DragSys, MenuSys } {
         run_gui()
     }
 }

@@ -13,9 +13,7 @@ pub fn load_history(path: str) -> History needs { std.sys.Fs } fails { Fail } {
     let h: History = std.json.decode(text) catch {
         std.json.Bad { .. } => fail Fail.of("history file is not valid JSON")
     }
-    let sorted = h
-    History.sort_recent(mut sorted)
-    sorted
+    h
 }
 
 pub fn save_history(path: str, h: History) -> () needs { std.sys.Fs } fails { Fail } {

@@ -11,13 +11,16 @@ It keeps one list of connection history, browses remote folders with native file
 - SFTP private keys, including passphrase-protected keys
 - Saved AWS profiles from `~/.aws`
 - Expired AWS login sessions ask to confirm, then run `aws login` for the selected profile
-- One connection history list, with edit and remove for each saved connection
+- One connection history list, sorted by name, with edit and remove for each saved connection
+- Click a connection column header to sort by that column
+- Import Hosts from Cyberduck, in the Preen menu, adds SFTP and S3 bookmarks and leaves passwords in the Cyberduck keychain
 - Transfer queue with stop, resume, and clear completed
 - Folder tree with Filename, Size, Modified, and Extension columns
 - Dotfiles stay hidden until Hidden Files is turned on
 - Native file and folder icons
 - Right-click menu to open, edit, download, rename, delete, and inspect files
 - Spacebar Quick Look preview for the selected file
+- Command-Down opens the selected folder or file
 
 ## Requirements
 

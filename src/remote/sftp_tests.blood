@@ -60,3 +60,21 @@ test "sftp failure detail keeps a plain ssh error" {
     let text = "ssh: connect to host example.com port 22: Connection refused\n"
     assert sftp_failure_detail(text, "") == "ssh: connect to host example.com port 22: Connection refused"
 }
+
+test "sftp failure detail keeps a missing remote path" {
+    let text = "sftp> cd \"/no-such-dir\"\nstat remote: No such file or directory\n"
+    assert sftp_failure_detail("", text) == "stat remote: No such file or directory"
+}
+
+test "ssh control path option quotes spaces" {
+    assert ssh_option_path("ControlPath", "/tmp/preen pw/ctl.sock") == "ControlPath=\"/tmp/preen pw/ctl.sock\""
+}
+
+test "password login is used only for a password without a key" {
+    let password = SftpTarget { host: "files.example.test", username: "andy", password: "secret" }
+    let keyed = SftpTarget { host: "files.example.test", username: "andy", password: "secret", identity: "/tmp/id" }
+    let agent = SftpTarget { host: "files.example.test", username: "andy" }
+    assert password_login(password, false)
+    assert !password_login(keyed, true)
+    assert !password_login(agent, false)
+}

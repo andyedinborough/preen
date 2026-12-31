@@ -26,3 +26,7 @@ int32_t preen_drag_finish(uint64_t promise_id, int32_t ok) {
     (void)ok;
     return 0;
 }
+
+int32_t preen_menu_install(void) { return 0; }
+int32_t preen_menu_import_pending(void) { return 0; }
+int32_t preen_menu_take_import(void) { return 0; }

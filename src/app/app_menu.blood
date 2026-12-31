@@ -1,0 +1,19 @@
+namespace preen
+
+pub extern service MenuSys {
+    fn install() -> i32 = "preen_menu_install"
+    fn pending() -> i32 = "preen_menu_import_pending"
+    fn take_import() -> i32 = "preen_menu_take_import"
+}
+
+pub fn menu_install() needs { MenuSys } {
+    let _ = MenuSys.install()
+}
+
+pub fn menu_import_pending() -> bool needs { MenuSys } {
+    MenuSys.pending() != 0
+}
+
+pub fn menu_take_import() -> bool needs { MenuSys } {
+    MenuSys.take_import() != 0
+}

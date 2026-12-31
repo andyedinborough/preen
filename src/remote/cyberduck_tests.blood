@@ -1,0 +1,136 @@
+namespace preen
+
+fn duck_plist(body: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>$body</dict></plist>"
+}
+
+test "an SFTP bookmark keeps the host, user, path, and private key" {
+    let xml = duck_plist("<key>Protocol</key><string>sftp</string><key>Hostname</key><string>files.example.test</string><key>Port</key><string>2222</string><key>Username</key><string>andy</string><key>Nickname</key><string>Studio</string><key>Path</key><string>/home/andy</string><key>Private Key File Dictionary</key><dict><key>Path</key><string>/Users/andy/.ssh/id_ed25519</string></dict>")
+    let .Some(connection) = connection_from_duck(xml)? else {
+        assert false
+        return
+    }
+    assert connection.protocol == "sftp"
+    assert connection.host == "files.example.test"
+    assert connection.port == 2222
+    assert connection.username == "andy"
+    assert connection.nickname == "Studio"
+    assert connection.path == "/home/andy"
+    assert connection.identity == "/Users/andy/.ssh/id_ed25519"
+    assert connection.id == "sftp://andy@files.example.test:2222"
+    assert connection.last_used_ns == 0
+}
+
+test "a legacy private key path is imported" {
+    let xml = duck_plist("<key>Protocol</key><string>sftp</string><key>Hostname</key><string>files.example.test</string><key>Username</key><string>andy</string><key>Private Key File</key><string>~/.ssh/id_rsa</string>")
+    let .Some(connection) = connection_from_duck(xml)? else {
+        assert false
+        return
+    }
+    assert connection.port == 22
+    assert connection.identity == "~/.ssh/id_rsa"
+}
+
+test "an S3 CLI bookmark uses the username as the AWS profile" {
+    let xml = duck_plist("<key>Protocol</key><string>s3</string><key>Provider</key><string>s3-cli</string><key>Nickname</key><string>Logs</string><key>Hostname</key><string>s3.amazonaws.com</string><key>Port</key><string>443</string><key>Username</key><string>production</string><key>Region</key><string>us-west-2</string><key>Path</key><string>/logs</string>")
+    let .Some(connection) = connection_from_duck(xml)? else {
+        assert false
+        return
+    }
+    assert connection.protocol == "s3"
+    assert connection.aws_profile == "production"
+    assert connection.aws_region == "us-west-2"
+    assert connection.endpoint == ""
+    assert connection.nickname == "Logs"
+    assert connection.path == "/logs"
+    assert connection.id == "s3://profile:production@us-west-2"
+}
+
+test "a manual S3 bookmark keeps the access key and custom endpoint" {
+    let xml = duck_plist("<key>Protocol</key><string>s3</string><key>Hostname</key><string>objects.example.test</string><key>Port</key><string>9000</string><key>Username</key><string>AKIAEXAMPLE</string><key>Region</key><string>us-east-1</string>")
+    let .Some(connection) = connection_from_duck(xml)? else {
+        assert false
+        return
+    }
+    assert connection.username == "AKIAEXAMPLE"
+    assert connection.aws_profile == ""
+    assert connection.endpoint == "https://objects.example.test:9000"
+    assert connection.id == "s3://AKIAEXAMPLE@https://objects.example.test:9000"
+}
+
+test "unsupported Cyberduck protocols are skipped" {
+    let xml = duck_plist("<key>Protocol</key><string>ftp</string><key>Hostname</key><string>ftp.example.test</string><key>Username</key><string>andy</string>")
+    assert connection_from_duck(xml)? is .None
+}
+
+test "import skips hosts that are already saved and leaves recent connections first" {
+    let history = History {}
+    let saved = Connection {
+        id: "sftp://andy@files.example.test:22"
+        protocol: "sftp"
+        host: "files.example.test"
+        username: "andy"
+        last_used_ns: 50
+    }
+    History.remember(mut history, saved)
+    let incoming: Vec<Connection> = [
+        Connection { id: "sftp://andy@files.example.test:22", protocol: "sftp", host: "files.example.test", username: "andy" },
+        Connection { id: "sftp://andy@other.example.test:22", protocol: "sftp", host: "other.example.test", username: "andy", nickname: "Other" },
+    ]
+    let result = remember_imported(mut history, move incoming)
+    assert result.imported == 1
+    assert result.already == 1
+    assert history.connections.len() == 2
+    assert history.connections[0].id == "sftp://andy@files.example.test:22"
+    assert history.connections[1].nickname == "Other"
+    assert import_message(1, 1, 0) == "Imported 1 host from Cyberduck, skipped 1 already saved"
+    assert import_message(0, 2, 0) == "Those Cyberduck hosts are already in Preen"
+    assert import_message(0, 1, 1) == "Those Cyberduck hosts are already in Preen, skipped 1 unsupported"
+}
+
+test "bookmark folders import SFTP files and skip other protocols" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("preen-duck")?
+        let bookmarks = dir.path()
+        bookmarks.push("/Bookmarks")
+        let made = try std.sys.Fs.make_dir_all(bookmarks)
+        let sftp = duck_plist("<key>Protocol</key><string>sftp</string><key>Hostname</key><string>files.example.test</string><key>Username</key><string>andy</string><key>Nickname</key><string>Files</string>")
+        let ftp = duck_plist("<key>Protocol</key><string>ftp</string><key>Hostname</key><string>ftp.example.test</string>")
+        let wrote_sftp = try std.sys.write_text(std.path.join(bookmarks, "files.duck"), sftp)
+        let wrote_ftp = try std.sys.write_text(std.path.join(bookmarks, "ftp.duck"), ftp)
+        let wrote_notes = try std.sys.write_text(std.path.join(bookmarks, "notes.txt"), "ignore")
+        let scan = scan_duck_paths([bookmarks])
+        std.test.TempDir.close_quiet(move dir)
+        made?
+        wrote_sftp?
+        wrote_ftp?
+        wrote_notes?
+        assert scan.connections.len() == 1
+        assert scan.connections[0].nickname == "Files"
+        assert scan.skipped == 1
+        assert scan.unreadable == 0
+    }
+}
+
+test "a binary Cyberduck bookmark converts on macOS" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("preen-bplist")?
+        let path = dir.path()
+        path.push("/studio.duck")
+        let xml = duck_plist("<key>Protocol</key><string>sftp</string><key>Hostname</key><string>files.example.test</string><key>Username</key><string>andy</string>")
+        let wrote = try std.sys.write_text(path, xml)
+        let cmd = std.sys.command("/usr/bin/plutil")
+        std.sys.arg(mut cmd, "-convert")
+        std.sys.arg(mut cmd, "binary1")
+        std.sys.arg(mut cmd, path)
+        let converted = try std.sys.Process.run_status(cmd)
+        let scan = scan_duck_paths([path])
+        std.test.TempDir.close_quiet(move dir)
+        wrote?
+        let out = converted?
+        assert succeeded(out.status)
+        assert scan.connections.len() == 1
+        assert scan.connections[0].host == "files.example.test"
+    }
+}

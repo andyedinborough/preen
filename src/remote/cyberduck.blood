@@ -1,0 +1,385 @@
+namespace preen
+
+/// Result of reading Cyberduck bookmark files.
+@derive(Eq)
+pub struct DuckScan {
+    pub connections: Vec<Connection> = []
+    pub skipped: u64 = 0
+    pub unreadable: u64 = 0
+    pub listed: bool = false
+    pub denied: bool = false
+}
+
+/// How many imported hosts were new, and how many were already saved.
+@derive(Copy, Eq)
+pub struct DuckImport {
+    pub imported: u64 = 0
+    pub already: u64 = 0
+}
+
+priv struct DuckFields {
+    protocol: str = ""
+    provider: str = ""
+    hostname: str = ""
+    port: str = ""
+    username: str = ""
+    nickname: str = ""
+    path: str = ""
+    identity: str = ""
+    aws_region: str = ""
+}
+
+/// Folders where Cyberduck keeps `.duck` bookmarks.
+pub fn cyberduck_bookmark_dirs() -> Vec<str> needs { std.sys.Env } fails { Fail } {
+    let home = home_dir()?
+    let dirs: Vec<str> = []
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("APPDATA") is .Some(appdata) && appdata.len() > 0 {
+            dirs.push(std.path.join(appdata, "Cyberduck/Bookmarks"))
+        } else {
+            dirs.push(std.path.join(home, "AppData/Roaming/Cyberduck/Bookmarks"))
+        }
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) && local.len() > 0 {
+            dirs.push(std.path.join(local, "Packages/iterate.37637C3DE32E5_gr99yradmgg3r/LocalCache/Roaming/Cyberduck/Bookmarks"))
+        }
+        return dirs
+    }
+    if std.os.target() is .MacOs {
+        dirs.push(std.path.join(home, "Library/Group Containers/G69SCX94XU.duck/Library/Application Support/duck/Bookmarks"))
+        dirs.push(std.path.join(home, "Library/Application Support/Cyberduck/Bookmarks"))
+        dirs.push(std.path.join(home, "Library/Containers/ch.sudo.cyberduck/Data/Library/Application Support/Cyberduck/Bookmarks"))
+        return dirs
+    }
+    dirs.push(std.path.join(home, ".config/Cyberduck/Bookmarks"))
+    dirs.push(std.path.join(home, ".duck/Bookmarks"))
+    dirs
+}
+
+/// Read every known Cyberduck bookmark folder.
+pub fn scan_cyberduck_bookmarks() -> DuckScan needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let profiles = load_saved_profiles() ?? []
+    let scan = DuckScan {}
+    for dir in cyberduck_bookmark_dirs()? {
+        scan_bookmark_dir(mut scan, dir, profiles)
+    }
+    scan
+}
+
+/// Read `.duck` files, or every `.duck` file inside a chosen folder.
+pub fn scan_duck_paths(paths: Vec<str>) -> DuckScan needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let profiles = load_saved_profiles() ?? []
+    let scan = DuckScan {}
+    for path in paths {
+        let listed = std.sys.Fs.list(path) catch {
+            std.sys.IoError { .. } => {
+                read_duck_path(mut scan, path, profiles)
+                continue
+            }
+        }
+        scan.listed = true
+        for entry in listed {
+            if entry.name.starts_with(".") { continue }
+            if !entry.name.ends_with(".duck") { continue }
+            if entry.kind is .Dir { continue }
+            read_duck_path(mut scan, std.path.join(path, entry.name), profiles)
+        }
+    }
+    scan
+}
+
+/// Add imported hosts that are not already in history. Existing connections stay in place.
+pub fn remember_imported(mut history: History, move connections: Vec<Connection>) -> DuckImport {
+    let result = DuckImport {}
+    for connection in connections {
+        if History.find(history, connection.id) is .Some(_) {
+            result.already += 1
+        } else {
+            history.connections.push(connection.clone())
+            result.imported += 1
+        }
+    }
+    result
+}
+
+pub fn import_message(imported: u64, already: u64, skipped: u64) -> str {
+    if imported == 0 && already > 0 {
+        let message = "Those Cyberduck hosts are already in Preen"
+        if skipped > 0 { message.push(", skipped $skipped unsupported") }
+        return message
+    }
+    if imported == 0 {
+        let message = "No SFTP or S3 hosts to import from Cyberduck"
+        if skipped > 0 { message.push(", skipped $skipped unsupported") }
+        return message
+    }
+    let noun = if imported == 1 { "host" } else { "hosts" }
+    let message = "Imported $imported $noun from Cyberduck"
+    if already > 0 {
+        message.push(", skipped $already already saved")
+    }
+    if skipped > 0 {
+        message.push(", skipped $skipped unsupported")
+    }
+    message
+}
+
+/// Parse one Cyberduck bookmark. `.None` means the host is not SFTP or S3.
+pub fn connection_from_duck(xml_text: str) -> Option<Connection> fails { Fail } {
+    let fields = parse_duck_fields(xml_text)?
+    connection_from_fields(fields)
+}
+
+priv fn scan_bookmark_dir(mut scan: DuckScan, dir: str, profiles: Vec<AwsProfile>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let listed = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .Denied { scan.denied = true }
+            return
+        }
+    }
+    scan.listed = true
+    for entry in listed {
+        if entry.name.starts_with(".") { continue }
+        if !entry.name.ends_with(".duck") { continue }
+        if entry.kind is .Dir { continue }
+        read_duck_path(mut scan, std.path.join(dir, entry.name), profiles)
+    }
+}
+
+priv fn read_duck_path(mut scan: DuckScan, path: str, profiles: Vec<AwsProfile>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match (try read_duck_file(path)) {
+        .Ok(found) => {
+            if found is .Some(connection) {
+                let ready = prepare_connection(connection, profiles)
+                scan.connections.push(ready)
+            } else {
+                scan.skipped += 1
+            }
+        }
+        .Err(_) => scan.unreadable += 1
+    }
+}
+
+priv fn read_duck_file(path: str) -> Option<Connection> needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not read a Cyberduck bookmark")
+    }
+    let xml_text = if is_bplist(bytes) {
+        plist_xml(path)?
+    } else {
+        std.bytes.to_str(bytes) catch {
+            std.Malformed { .. } => fail Fail.of("Cyberduck bookmark is not valid UTF-8")
+        }
+    }
+    connection_from_duck(xml_text)?
+}
+
+priv fn prepare_connection(move connection: Connection, profiles: Vec<AwsProfile>) -> Connection needs { std.sys.Env } {
+    let ready = connection
+    if ready.identity.len() > 0 {
+        ready.identity = expand_home(ready.identity) ?? ready.identity.clone()
+    }
+    if ready.protocol == "s3" && ready.aws_region.len() == 0 {
+        if ready.aws_profile.len() > 0 {
+            ready.aws_region = profile_aws_region(profiles, ready.aws_profile)
+        } else {
+            ready.aws_region = "us-east-1"
+        }
+    }
+    if ready.protocol == "s3" { ready.id = Connection.canonical_id(ready) }
+    ready
+}
+
+priv fn is_bplist(bytes: [u8]) -> bool {
+    if bytes.len() < 6 { return false }
+    bytes[0] == 'b' && bytes[1] == 'p' && bytes[2] == 'l' && bytes[3] == 'i' && bytes[4] == 's' && bytes[5] == 't'
+}
+
+priv fn plist_xml(path: str) -> str needs { std.sys.Process } fails { Fail } {
+    if !(std.os.target() is .MacOs) {
+        fail Fail.of("Cyberduck bookmark is a binary property list")
+    }
+    let cmd = std.sys.command("/usr/bin/plutil")
+    std.sys.arg(mut cmd, "-convert")
+    std.sys.arg(mut cmd, "xml1")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not convert a Cyberduck bookmark")
+    }
+    if out.timed_out || !succeeded(out.status) || out.stdout.trim().len() == 0 {
+        fail Fail.of("could not convert a Cyberduck bookmark")
+    }
+    out.stdout
+}
+
+priv fn parse_duck_fields(xml_text: str) -> DuckFields fails { Fail } {
+    let fields = DuckFields {}
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(xml_text))
+    scanner.finish()
+    let dict_depth: u64 = 0
+    let identity_depth: u64 = 0
+    let in_identity = false
+    let reading_key = false
+    let reading_value = false
+    let key_text = ""
+    let value_text = ""
+    let current_key = ""
+    loop {
+        let step = scanner.next() catch {
+            _ => fail Fail.of("Cyberduck bookmark is not valid XML")
+        }
+        match step {
+            .Eof => break,
+            .NeedMore => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let name = std.text.from_utf8_lossy(token.local(buf))
+                    if name == "dict" {
+                        dict_depth += 1
+                        if current_key == "Private Key File Dictionary" && dict_depth == 2 {
+                            in_identity = true
+                            identity_depth = dict_depth
+                        }
+                        current_key = ""
+                    } else if name == "key" {
+                        reading_key = true
+                        key_text = ""
+                        if token.kind is .EmptyTag { reading_key = false }
+                    } else if name == "string" || name == "integer" {
+                        reading_value = true
+                        value_text = ""
+                        if token.kind is .EmptyTag {
+                            reading_value = false
+                            take_value(mut fields, current_key, "", dict_depth, in_identity)
+                            current_key = ""
+                        }
+                    }
+                } else if token.kind is .Text || token.kind is .Cdata {
+                    let piece = xml.decode(token.content(buf))
+                    if reading_key { key_text.push(piece) }
+                    if reading_value { value_text.push(piece) }
+                } else if token.kind is .EndTag {
+                    let name = std.text.from_utf8_lossy(token.local(buf))
+                    if name == "key" {
+                        reading_key = false
+                        current_key = key_text.trim()
+                    } else if name == "string" || name == "integer" {
+                        reading_value = false
+                        take_value(mut fields, current_key, value_text.trim(), dict_depth, in_identity)
+                        current_key = ""
+                    } else if name == "dict" {
+                        if in_identity && dict_depth == identity_depth { in_identity = false }
+                        if dict_depth > 0 { dict_depth -= 1 }
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+priv fn take_value(mut fields: DuckFields, key: str, value: str, dict_depth: u64, in_identity: bool) {
+    if in_identity {
+        if key == "Path" && value.len() > 0 { fields.identity = value.clone() }
+        return
+    }
+    if dict_depth != 1 { return }
+    if key == "Protocol" { fields.protocol = value.clone() }
+    if key == "Provider" { fields.provider = value.clone() }
+    if key == "Hostname" { fields.hostname = value.clone() }
+    if key == "Port" { fields.port = value.clone() }
+    if key == "Username" { fields.username = value.clone() }
+    if key == "Nickname" { fields.nickname = value.clone() }
+    if key == "Path" { fields.path = value.clone() }
+    if key == "Private Key File" && value.len() > 0 { fields.identity = value.clone() }
+    if key == "Region" { fields.aws_region = value.clone() }
+}
+
+priv fn connection_from_fields(fields: DuckFields) -> Option<Connection> {
+    let protocol = std.text.ascii_lower_str(fields.protocol.trim())
+    if protocol == "sftp" { return sftp_from_fields(fields) }
+    if protocol == "s3" { return s3_from_fields(fields) }
+    .None
+}
+
+priv fn sftp_from_fields(fields: DuckFields) -> Option<Connection> {
+    let host = fields.hostname.trim()
+    if host.len() == 0 { return .None }
+    let port = if fields.port.trim().len() == 0 {
+        22
+    } else {
+        std.num.parse_u64(fields.port.trim()) ?? 22
+    }
+    let username = fields.username.trim()
+    .Some(Connection {
+        id: Connection.sftp_id(host, port, username)
+        protocol: "sftp"
+        nickname: fields.nickname.trim()
+        host
+        port
+        username
+        identity: fields.identity.trim()
+        path: fields.path.trim()
+        last_used_ns: 0
+    })
+}
+
+priv fn s3_from_fields(fields: DuckFields) -> Option<Connection> {
+    let provider = std.text.ascii_lower_str(fields.provider.trim())
+    let host = fields.hostname.trim()
+    let username = fields.username.trim()
+    let aws_region = s3_region(fields.aws_region.trim(), host)
+    if provider == "s3-cli" {
+        if username.len() == 0 { return .None }
+        let endpoint = s3_endpoint(host, fields.port.trim())
+        return .Some(Connection {
+            id: Connection.s3_profile_id(username, aws_region, endpoint)
+            protocol: "s3"
+            nickname: fields.nickname.trim()
+            aws_region
+            aws_profile: username
+            endpoint
+            path: fields.path.trim()
+            last_used_ns: 0
+        })
+    }
+    if username.len() == 0 && host.len() == 0 { return .None }
+    let endpoint = s3_endpoint(host, fields.port.trim())
+    .Some(Connection {
+        id: Connection.s3_id(username, aws_region, endpoint)
+        protocol: "s3"
+        nickname: fields.nickname.trim()
+        username
+        aws_region
+        endpoint
+        path: fields.path.trim()
+        last_used_ns: 0
+    })
+}
+
+priv fn s3_region(saved: str, host: str) -> str {
+    if saved.len() > 0 { return saved.clone() }
+    let lower = std.text.ascii_lower_str(host)
+    if lower == "s3.amazonaws.com" || lower.len() == 0 { return "" }
+    let marker = ".amazonaws.com"
+    if !lower.ends_with(marker) && !lower.ends_with(".amazonaws.com.cn") { return "" }
+    let parts = lower.split(".")
+    // s3.us-west-2.amazonaws.com or s3.dualstack.us-west-2.amazonaws.com
+    if parts.len() >= 4 && parts[0] == "s3" {
+        if parts[1] == "dualstack" && parts.len() >= 5 { return parts[2].clone() }
+        if parts[1] != "amazonaws" { return parts[1].clone() }
+    }
+    ""
+}
+
+priv fn s3_endpoint(host: str, port: str) -> str {
+    if host.len() == 0 { return "" }
+    let lower = std.text.ascii_lower_str(host)
+    if lower.contains("amazonaws.com") { return "" }
+    if host.starts_with("http://") || host.starts_with("https://") { return host.clone() }
+    let chosen = if port.len() == 0 { "443" } else { port.clone() }
+    if chosen == "443" { "https://$host" } else { "https://$host:$chosen" }
+}
