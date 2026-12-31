@@ -1,8 +1,24 @@
 # Preen
 
+<img src="assets/preen-readme.png" width="96" alt="Preen app icon">
+
 Preen is an SFTP and Amazon S3 file transfer app. It is inspired by CyberDuck.
 
 It keeps one list of connection history, browses remote folders with native file icons, and runs uploads and downloads through a transfer queue.
+
+## Screenshots
+
+Connection history:
+
+![Connection history](assets/screenshots/history.png)
+
+Open Connection:
+
+![Open Connection dialog](assets/screenshots/connect.png)
+
+Remote folder:
+
+![Remote folder browser](assets/screenshots/browser.png)
 
 ## Features
 
@@ -67,6 +83,8 @@ blood build --release -o preen.exe
 ## Releases
 
 Tagged versions publish Mac and Windows builds from GitHub Actions. Download the latest archive from the repository Releases page. Preen checks that page for a newer release, and About shows the version of the running app.
+
+The Mac app is signed so its bundle matches the executable, and it is not notarized by Apple. After a download, macOS may say it could not verify Preen. Open System Settings, go to Privacy & Security, and choose Open Anyway.
 
 ## Data
 

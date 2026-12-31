@@ -52,4 +52,10 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# The Blood binary is linker-signed as a bare executable. Copying it into the
+# bundle leaves that signature invalid, and macOS reports a quarantined
+# download as damaged. Sign the finished bundle so the resources match.
+codesign --force --sign - --identifier dev.andyedinborough.preen "$app"
+codesign --verify --deep --strict "$app"
+
 echo "$app"

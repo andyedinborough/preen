@@ -38,6 +38,7 @@ jobs:
       - name: Package
         run: |
           sh scripts/package-macos.sh preen dist
+          codesign --verify --deep --strict dist/Preen.app
           ditto -c -k --keepParent dist/Preen.app dist/preen-macos-arm64.zip
 
       - uses: actions/upload-artifact@v4
