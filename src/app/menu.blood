@@ -5,6 +5,7 @@ pub fn browser_menu_entries(entry: Option<Entry>) -> Vec<ui.kit.MenuEntry> {
     if entry is .Some(e) {
         out.push(.Action { id: "open", label: "Open" })
         if !e.dir {
+            out.push(.Action { id: "openwith", label: "Open with...", shortcut: "›" })
             out.push(.Action { id: "edit", label: "Edit" })
         }
         out.push(.Action { id: "download", label: "Download" })
@@ -44,6 +45,63 @@ pub fn connection_menu_entries() -> Vec<ui.kit.MenuEntry> {
     out.push(.Separator)
     out.push(.Action { id: "remove", label: "Remove", destructive: true })
     out
+}
+
+/// Applications that can open the file, with Other... last.
+pub fn open_with_menu_entries(apps: Vec<OpenApp>) -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = []
+    for i in 0..apps.len() {
+        out.push(.Action { id: "openwith-$i", label: apps[i].name.clone() })
+    }
+    out.push(.Action { id: "openwith-other", label: "Other..." })
+    out
+}
+
+/// Index encoded in an open-with submenu id, or none for Other... and unknown ids.
+pub fn open_with_app_index(action: str) -> Option<u64> {
+    if !action.starts_with("openwith-") || action == "openwith-other" { return .None }
+    let digits: view str = action[9..action.len()]
+    let n = std.num.parse_u64(digits.to_owned()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(n)
+}
+
+/// Top of a menu row, including panel padding and gaps between rows.
+pub fn menu_row_top(entries: Vec<ui.kit.MenuEntry>, index: u64) -> f32 {
+    let y: f32 = 4.0
+    let last = if index < entries.len() { index } else { entries.len() }
+    for i in 0..last {
+        match entries[i] {
+            ui.kit.MenuEntry.Separator => y += 11.0
+            ui.kit.MenuEntry.SectionHeader { label: _ } => y += 26.0
+            ui.kit.MenuEntry.Action { id: _, label: _, shortcut: _, disabled: _, destructive: _ } => y += 30.0
+        }
+    }
+    y
+}
+
+/// Places a submenu beside its parent row, keeping the panel inside the window.
+pub fn submenu_origin(left: f32, top: f32, width: f32, row_y: f32, sub_w: f32, sub_h: f32, view_w: f32, view_h: f32) -> (f32, f32) {
+    let margin: f32 = 8.0
+    let right = left + width - 4.0
+    let x = if right + sub_w + margin <= view_w {
+        right
+    } else {
+        let flipped = left - sub_w + 4.0
+        if flipped < margin { margin } else { flipped }
+    }
+    let y = top + row_y
+    let placed = if view_h > sub_h + margin * 2.0 && y + sub_h > view_h - margin {
+        let flipped = view_h - margin - sub_h
+        if flipped < margin { margin } else { flipped }
+    } else if y < margin {
+        margin
+    } else {
+        y
+    }
+    (x, placed)
 }
 
 pub fn browser_menu_id(entries: Vec<ui.kit.MenuEntry>, index: u32) -> str {

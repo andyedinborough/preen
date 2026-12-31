@@ -6,9 +6,7 @@ dest_dir=${1:-"${HOME}/Applications"}
 app="$root/dist/Preen.app"
 dest="$dest_dir/Preen.app"
 
-if [ ! -d "$app" ]; then
-  sh "$root/scripts/package.sh"
-fi
+sh "$root/scripts/package.sh"
 
 if [ ! -x "$app/Contents/MacOS/Preen" ]; then
   echo "missing packaged app: $app" >&2

@@ -193,3 +193,84 @@ pub fn drop_listings(listings: Vec<FolderListing>, path: str) -> Vec<FolderListi
     }
     kept
 }
+
+/// True when `path` is in the current browser selection.
+pub fn path_picked(picked: Vec<str>, path: str) -> bool {
+    path.len() > 0 && picked.contains(path)
+}
+
+/// Selection that contains only `path`. An empty path clears the selection.
+pub fn pick_only(path: str) -> Vec<str> {
+    if path.len() == 0 { return [] }
+    [path.clone()]
+}
+
+/// Add `path` to the selection, or remove it when it is already selected.
+pub fn toggle_pick(move picked: Vec<str>, path: str) -> Vec<str> {
+    if path.len() == 0 { return picked }
+    if picked.contains(path) {
+        let kept: Vec<str> = []
+        for item in picked {
+            if item != path { kept.push(item.clone()) }
+        }
+        return kept
+    }
+    picked.push(path.clone())
+    picked
+}
+
+/// Visible rows from `anchor` through `path`, inclusive. Missing ends select `path` alone.
+pub fn range_pick(rows: Vec<BrowserRow>, anchor: str, path: str) -> Vec<str> {
+    let .Some(from) = row_index(rows, anchor) else { return pick_only(path) }
+    let .Some(to) = row_index(rows, path) else { return pick_only(path) }
+    let lo = std.num.min(from, to)
+    let hi = std.num.max(from, to)
+    let out: Vec<str> = []
+    for i in lo..=hi {
+        out.push(rows[i].entry.path.clone())
+    }
+    out
+}
+
+/// After a toggle removes the anchor, keep the last remaining path as the new anchor.
+pub fn pick_anchor(picked: Vec<str>, current: str) -> str {
+    if path_picked(picked, current) { return current.clone() }
+    if picked.len() == 0 { return "" }
+    picked[picked.len() - 1].clone()
+}
+
+priv fn path_depth(path: str) -> u64 {
+    let depth: u64 = 0
+    for ch in path.chars() {
+        let unit: u32 = ch
+        if unit == 47 { depth += 1 }
+    }
+    depth
+}
+
+/// Delete children before their parents so a folder delete does not race its contents.
+pub fn deepest_first(move entries: Vec<Entry>) -> Vec<Entry> {
+    entries.sort_by { a, b =>
+        let left = path_depth(a.path)
+        let right = path_depth(b.path)
+        if left > right {
+            .Less
+        } else if left < right {
+            .Greater
+        } else if a.path.len() > b.path.len() {
+            .Less
+        } else if a.path.len() < b.path.len() {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    entries
+}
+
+/// Confirmation copy for one named item or a multi-item selection.
+pub fn delete_prompt(count: u64, name: str) -> str {
+    if count == 1 { return "Delete $name from the server?" }
+    if count > 1 { return "Delete $count items from the server?" }
+    "Delete this item from the server?"
+}

@@ -44,6 +44,8 @@ pub enum Msg {
     HistoryContext(str)
     Open(str)
     Select(str)
+    SelectToggle(str)
+    SelectRange(str)
     ToggleExpand(str)
     ToggleHidden
     PathMenu
@@ -70,6 +72,8 @@ pub enum Msg {
     HistoryContextAt(str, f32, f32)
     CloseMenu
     MenuPick(u32)
+    MenuHover(u32)
+    MenuSubPick(u32)
     RenameName(str)
     ConfirmRename
     CancelRename
@@ -89,6 +93,11 @@ pub enum Msg {
     SelectDown
     OpenSelected
     SortHistory(str)
+    OpenAbout
+    CloseAbout
+    CheckUpdates
+    InstallUpdate
+    DismissUpdate
 }
 
 pub struct App {
@@ -131,6 +140,7 @@ pub struct App {
     pub nav_back: Vec<str> = []
     pub nav_forward: Vec<str> = []
     pub selected: str = ""
+    pub picked: Vec<str> = []
     pub history_selected: str = ""
     pub history_sort: str = "name"
     pub history_sort_desc: bool = false
@@ -145,11 +155,15 @@ pub struct App {
     pub menu_x: f32 = 48.0
     pub menu_y: f32 = 78.0
     pub menu_align_end: bool = false
+    pub menu_sub: str = ""
+    pub menu_apps: Vec<OpenApp> = []
+    pub open_app: str = ""
     pub view_w: f32 = 1080.0
     pub view_h: f32 = 720.0
     pub rename_open: bool = false
     pub rename_name: str = ""
     pub delete_open: bool = false
+    pub delete_rest: Vec<Entry> = []
     pub info_open: bool = false
     pub mkdir_open: bool = false
     pub edits: Vec<EditWatch> = []
@@ -174,6 +188,16 @@ pub struct App {
     pub drag_started: bool = false
     pub drag_links: Vec<DragLink> = []
     pub drop_hint: bool = false
+    pub about_open: bool = false
+    pub update_open: bool = false
+    pub update_latest: str = ""
+    pub update_url: str = ""
+    pub update_note: str = ""
+    pub update_pid: u32 = 0
+    pub update_result: str = ""
+    pub update_kind: str = ""
+    pub update_manual: bool = false
+    pub update_launch_checked: bool = false
 }
 
 pub fn App.fresh() -> App needs { std.sys.Env, std.sys.Fs } {
@@ -295,7 +319,7 @@ priv fn go_remote(mut app: App, move path: str) needs { std.sys.Env, std.sys.Fs,
         app.nav_forward = []
     }
     app.cwd = path
-    app.selected = ""
+    clear_picks(mut app)
     app.entries = []
     clear_tree(mut app)
     App.reload(mut app)
@@ -307,7 +331,7 @@ priv fn nav_back(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     app.nav_back = app.nav_back.slice(0, app.nav_back.len() - 1)
     app.nav_forward.push(app.cwd.clone())
     app.cwd = prev
-    app.selected = ""
+    clear_picks(mut app)
     app.entries = []
     clear_tree(mut app)
     App.reload(mut app)
@@ -319,7 +343,7 @@ priv fn nav_forward(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Proce
     app.nav_forward = app.nav_forward.slice(0, app.nav_forward.len() - 1)
     app.nav_back.push(app.cwd.clone())
     app.cwd = next
-    app.selected = ""
+    clear_picks(mut app)
     app.entries = []
     clear_tree(mut app)
     App.reload(mut app)
@@ -346,7 +370,7 @@ priv fn expand_selected(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.P
         return
     }
     if child_row_path(visible_rows(app), entry.path) is .Some(child) {
-        app.selected = child
+        select_only(mut app, child)
     }
 }
 
@@ -362,7 +386,7 @@ priv fn move_selection(mut app: App, down: bool) {
     if app.screen is .Browse {
         let rows = visible_rows(app)
         if list_neighbor(rows.len(), row_index(rows, app.selected), down) is .Some(i) {
-            app.selected = rows[i].entry.path.clone()
+            select_only(mut app, rows[i].entry.path.clone())
         }
         return
     }
@@ -384,7 +408,7 @@ priv fn collapse_selected(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys
     let parent = parent_remote(entry.path)
     if parent == app.cwd || parent == entry.path { return }
     if entry_at(app, parent) is .Some(_) {
-        app.selected = parent
+        select_only(mut app, parent)
     }
 }
 
@@ -394,7 +418,7 @@ priv fn toggle_expand(mut app: App, path: str) needs { std.sys.Env, std.sys.Fs, 
         return
     }
     if !entry.dir { return }
-    app.selected = path.clone()
+    select_only(mut app, path)
     if path_expanded(app.expanded, path) {
         app.expanded = collapse_paths(app.expanded, path)
         app.listings = drop_listings(app.listings, path)
@@ -627,6 +651,25 @@ priv fn selected_entry(app: App) -> Option<Entry> {
     entry_at(app, app.selected)
 }
 
+priv fn selected_entries(app: App) -> Vec<Entry> {
+    let paths = if app.picked.len() > 0 { app.picked.clone() } else { pick_only(app.selected) }
+    let out: Vec<Entry> = []
+    for path in paths {
+        if entry_at(app, path) is .Some(entry) { out.push(entry) }
+    }
+    out
+}
+
+priv fn clear_picks(mut app: App) {
+    app.selected = ""
+    app.picked = []
+}
+
+priv fn select_only(mut app: App, path: str) {
+    app.selected = path.clone()
+    app.picked = pick_only(path)
+}
+
 priv fn entry_at(app: App, path: str) -> Option<Entry> {
     find_listed(app.entries, app.listings, path)
 }
@@ -639,6 +682,8 @@ priv fn open_path_menu(mut app: App, x: f32, y: f32) {
     app.menu_x = x
     app.menu_y = y
     app.menu_align_end = false
+    app.menu_sub = ""
+    app.menu_apps = []
     app.menu.set_open(true)
 }
 
@@ -650,17 +695,23 @@ priv fn open_header_menu(mut app: App, x: f32, y: f32) {
     app.menu_x = x
     app.menu_y = y
     app.menu_align_end = true
+    app.menu_sub = ""
+    app.menu_apps = []
     app.menu.set_open(true)
 }
 
 priv fn open_file_menu(mut app: App, path: str, x: f32, y: f32) {
-    app.selected = path.clone()
+    if path.len() == 0 || !path_picked(app.picked, path) {
+        select_only(mut app, path)
+    }
     app.menu_path = path.clone()
     app.menu_connection = ""
     app.menu_kind = ""
     app.menu_x = x
     app.menu_y = y
     app.menu_align_end = false
+    app.menu_sub = ""
+    app.menu_apps = []
     app.menu.set_open(true)
     app.rename_open = false
     app.delete_open = false
@@ -676,6 +727,8 @@ priv fn open_history_menu(mut app: App, id: str, x: f32, y: f32) {
     app.menu_x = x
     app.menu_y = y
     app.menu_align_end = false
+    app.menu_sub = ""
+    app.menu_apps = []
     app.menu.set_open(true)
     app.forget_open = false
 }
@@ -689,14 +742,30 @@ priv fn open_history_actions(mut app: App, id: str, x: f32, y: f32) {
     app.menu_x = x
     app.menu_y = y
     app.menu_align_end = true
+    app.menu_sub = ""
+    app.menu_apps = []
     app.menu.set_open(true)
     app.forget_open = false
 }
 
-priv fn close_overlays(mut app: App) {
+priv fn close_menu(mut app: App) {
     app.menu.close()
     app.menu_kind = ""
     app.menu_connection = ""
+    app.menu_sub = ""
+    app.menu_apps = []
+}
+
+priv fn open_with_submenu(mut app: App) needs { MenuSys } {
+    if app.menu_sub == "openwith" { return }
+    let .Some(entry) = entry_at(app, app.menu_path) else { return }
+    if entry.dir { return }
+    app.menu_apps = list_open_apps(entry.name)
+    app.menu_sub = "openwith"
+}
+
+priv fn close_overlays(mut app: App) {
+    close_menu(mut app)
     app.rename_open = false
     app.delete_open = false
     app.info_open = false
@@ -921,7 +990,7 @@ priv fn edit_remote_entry(mut app: App, entry: Entry) needs { std.sys.Env, std.s
 }
 
 priv fn apply_menu_action(mut app: App, action: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
-    app.menu.close()
+    close_menu(mut app)
     if action == "refresh" {
         App.reload(mut app)
         return
@@ -943,18 +1012,31 @@ priv fn apply_menu_action(mut app: App, action: str) needs { std.sys.Env, std.sy
         App.fail(mut app, "select a file or folder")
         return
     }
-    app.selected = entry.path.clone()
+    if action == "download" {
+        if path_picked(app.picked, entry.path) && app.picked.len() > 1 {
+            queue_downloads(mut app, selected_entries(app))
+        } else {
+            select_only(mut app, entry.path)
+            queue_download(mut app, entry)
+        }
+        return
+    }
+    if action == "delete" {
+        if !path_picked(app.picked, entry.path) { select_only(mut app, entry.path) }
+        app.delete_open = true
+        return
+    }
+    select_only(mut app, entry.path)
     if action == "open" {
         open_remote_entry(mut app, entry)
+    } else if action == "openwith" {
+        app.open_app = ""
+        start_fetch(mut app, entry, "openwith")
     } else if action == "edit" {
         edit_remote_entry(mut app, entry)
-    } else if action == "download" {
-        queue_download(mut app, entry)
     } else if action == "rename" {
         app.rename_name = entry.name.clone()
         app.rename_open = true
-    } else if action == "delete" {
-        app.delete_open = true
     } else if action == "info" {
         app.info_open = true
     }
@@ -983,17 +1065,25 @@ priv fn confirm_rename(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     start_remote(mut app, session, "rename", "Renaming ${entry.name}...")
 }
 
-priv fn confirm_delete(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    app.delete_open = false
+priv fn start_delete(mut app: App, entry: Entry) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(session) = app.session.clone() else { return }
-    let .Some(entry) = selected_entry(app) else {
-        App.fail(mut app, "select an item to delete")
-        return
-    }
     app.remote_path = entry.path.clone()
     app.remote_dir = entry.dir
     app.remote_name = entry.name.clone()
     start_remote(mut app, session, "delete", "Deleting ${entry.name}...")
+}
+
+priv fn confirm_delete(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    app.delete_open = false
+    let .Some(_) = app.session.clone() else { return }
+    let items = deepest_first(selected_entries(app))
+    if items.len() == 0 {
+        App.fail(mut app, "select an item to delete")
+        return
+    }
+    let first = items[0].clone()
+    app.delete_rest = if items.len() > 1 { items.slice(1, items.len()) } else { [] }
+    start_delete(mut app, first)
 }
 
 priv fn visible_rows(app: App) -> Vec<BrowserRow> {
@@ -1124,7 +1214,7 @@ priv fn start_next_transfer(mut app: App) needs { std.sys.Env, std.sys.Fs, std.s
     }
 }
 
-priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.Env, std.sys.Fs, std.sys.Process, MenuSys } {
     let op = app.remote_op.clone()
     let path = app.remote_path.clone()
     let name = app.remote_name.clone()
@@ -1133,7 +1223,13 @@ priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.E
     clear_remote(mut app)
     if !result.ok {
         app.pending_session = .None
+        app.open_app = ""
+        app.delete_rest = []
         App.fail(mut app, result.message.clone())
+        if op == "delete" {
+            App.reload(mut app)
+            App.fail(mut app, result.message.clone())
+        }
         if op == "connect" && !app.connect_open {
             if pending is .Some(session) && session.connection.protocol == "sftp" {
                 show_sftp_failure(mut app, session.connection)
@@ -1154,7 +1250,7 @@ priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.E
         app.editing_id = ""
         app.protocol_open = false
         app.profile_open = false
-        app.selected = ""
+        clear_picks(mut app)
         app.file_query = ""
         app.nav_back = []
         app.nav_forward = []
@@ -1183,12 +1279,18 @@ priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.E
     }
     if op == "rename" {
         app.rename_open = false
-        app.selected = local
+        select_only(mut app, local)
         App.reload(mut app)
         return
     }
     if op == "delete" {
-        app.selected = ""
+        if app.delete_rest.len() > 0 {
+            let next = app.delete_rest[0].clone()
+            app.delete_rest = app.delete_rest.slice(1, app.delete_rest.len())
+            start_delete(mut app, next)
+            return
+        }
+        clear_picks(mut app)
         App.reload(mut app)
         return
     }
@@ -1208,6 +1310,32 @@ priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.E
         }
         return
     }
+    if op == "openwith" {
+        let chosen = app.open_app.clone()
+        app.open_app = ""
+        if chosen.len() > 0 {
+            open_local_file_in(local, chosen) catch {
+                e => {
+                    App.fail(mut app, e.message)
+                    return
+                }
+            }
+            App.ok(mut app, "Opened $name")
+            return
+        }
+        let opened = open_local_file_with(local) catch {
+            e => {
+                App.fail(mut app, e.message)
+                return
+            }
+        }
+        if opened {
+            App.ok(mut app, "Opened $name")
+        } else {
+            App.ok(mut app, "Open cancelled")
+        }
+        return
+    }
     if op == "fetch" || op == "edit" {
         open_local_file(local) catch {
             e => App.fail(mut app, e.message)
@@ -1222,7 +1350,7 @@ priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.E
     }
 }
 
-priv fn poll_remote(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn poll_remote(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, MenuSys } {
     if app.remote_id.len() == 0 { return }
     match (try remote_job_paths(app.remote_id)) {
         .Ok(paths) => {
@@ -1244,6 +1372,7 @@ priv fn pump_queue(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, st
     poll_edits(mut app)
     poll_file_drag(mut app)
     poll_app_menu(mut app)
+    if poll_update(mut app) { ui.Cmds.quit(mut cmds) }
     settle_drag_links(mut app)
     start_next_transfer(mut app)
     let busy = work_busy(app) || app.edits.len() > 0 || app.drag_links.len() > 0
@@ -1257,6 +1386,149 @@ priv fn pump_queue(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, st
 priv fn poll_app_menu(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host, MenuSys } {
     menu_install()
     if menu_take_import() { import_cyberduck_hosts(mut app) }
+    if menu_take_about() { app.about_open = true }
+    if menu_take_update() { start_update_check(mut app, true) }
+}
+
+priv fn update_result_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    std.path.join(ensure_work_dir()?, name)
+}
+
+priv fn start_update_check(mut app: App, manual: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if app.update_pid != 0 { return }
+    match (try update_result_path("update-check.json")) {
+        .Ok(path) => {
+            let stale = std.sys.Fs.exists(path) catch {
+                std.sys.IoError { .. } => false
+            }
+            if stale {
+                std.sys.Fs.remove(path) catch {
+                    std.sys.IoError { .. } => {
+                        if manual { App.fail(mut app, "could not clear the previous update check") }
+                        return
+                    }
+                }
+            }
+            match (try start_update_job("update-check", "", path)) {
+                .Ok(pid) => {
+                    app.update_pid = pid
+                    app.update_result = path
+                    app.update_kind = "check"
+                    app.update_manual = manual
+                    if manual { App.ok(mut app, "Checking for updates...") }
+                }
+                .Err(e) => {
+                    if manual { App.fail(mut app, e.message) }
+                }
+            }
+        }
+        .Err(e) => {
+            if manual { App.fail(mut app, e.message) }
+        }
+    }
+}
+
+priv fn start_update_install(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if app.update_pid != 0 || app.update_url.len() == 0 { return }
+    match (try update_result_path("update-stage.json")) {
+        .Ok(path) => {
+            let stale = std.sys.Fs.exists(path) catch {
+                std.sys.IoError { .. } => false
+            }
+            if stale {
+                std.sys.Fs.remove(path) catch {
+                    std.sys.IoError { .. } => {
+                        App.fail(mut app, "could not clear the previous update download")
+                        return
+                    }
+                }
+            }
+            match (try start_update_job("update-stage", app.update_url, path)) {
+                .Ok(pid) => {
+                    app.update_pid = pid
+                    app.update_result = path
+                    app.update_kind = "stage"
+                    app.update_open = false
+                    App.ok(mut app, "Downloading update...")
+                }
+                .Err(e) => App.fail(mut app, e.message)
+            }
+        }
+        .Err(e) => App.fail(mut app, e.message)
+    }
+}
+
+priv fn poll_update(mut app: App) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !app.update_launch_checked {
+        app.update_launch_checked = true
+        start_update_check(mut app, false)
+    }
+    if app.update_pid == 0 { return false }
+    let ready = read_update_ready(app.update_kind, app.update_result)
+    if !ready && pid_alive(app.update_pid) { return false }
+    let kind = app.update_kind.clone()
+    let path = app.update_result.clone()
+    let manual = app.update_manual
+    app.update_pid = 0
+    app.update_result = ""
+    app.update_kind = ""
+    app.update_manual = false
+    if kind == "check" {
+        finish_update_check(mut app, path, manual)
+        return false
+    }
+    if kind == "stage" {
+        return finish_update_stage(mut app, path)
+    }
+    false
+}
+
+priv fn read_update_ready(kind: str, path: str) -> bool needs { std.sys.Fs } {
+    if kind == "check" { return read_update_check(path) is .Some(_) }
+    if kind == "stage" { return read_update_stage(path) is .Some(_) }
+    false
+}
+
+priv fn finish_update_check(mut app: App, path: str, manual: bool) needs { std.sys.Fs } {
+    let .Some(result) = read_update_check(path) else {
+        if manual { App.fail(mut app, "The update check did not finish") }
+        return
+    }
+    if !result.ok {
+        if manual { App.fail(mut app, result.message) }
+        return
+    }
+    if result.newer {
+        app.update_latest = result.latest.clone()
+        app.update_url = result.url.clone()
+        app.update_note = "Preen ${result.latest} is available. This copy is ${result.current}."
+        app.update_open = true
+        app.about_open = false
+        App.ok(mut app, "Update available")
+        return
+    }
+    if manual { App.ok(mut app, "Preen ${result.current} is up to date") }
+}
+
+priv fn finish_update_stage(mut app: App, path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(result) = read_update_stage(path) else {
+        App.fail(mut app, "The update download did not finish")
+        return false
+    }
+    if !result.ok {
+        App.fail(mut app, result.message)
+        return false
+    }
+    match (try launch_update_helper(result.staged, result.dest)) {
+        .Ok(_) => {
+            App.ok(mut app, "Installing update...")
+            true
+        }
+        .Err(e) => {
+            App.fail(mut app, e.message)
+            false
+        }
+    }
 }
 
 priv fn import_cyberduck_hosts(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host } {
@@ -1399,6 +1671,45 @@ priv fn queue_download(mut app: App, entry: Entry) needs { std.sys.Env, std.sys.
     App.ok(mut app, "Queued ${entry.name}")
 }
 
+priv fn queue_downloads(mut app: App, entries: Vec<Entry>) needs { std.sys.Env, std.sys.Fs, ui.desktop.Host } {
+    if entries.len() == 0 {
+        App.fail(mut app, "select a file or folder to download")
+        return
+    }
+    if entries.len() == 1 {
+        queue_download(mut app, entries[0].clone())
+        return
+    }
+    let .Some(session) = app.session.clone() else { return }
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+        can_choose_files: false
+        can_choose_directories: true
+        prompt: .Some("Download")
+    }) ?? .None
+    let .Some(paths) = picked else { return }
+    if paths.len() == 0 { return }
+    let dest = paths[0].clone()
+    let connection_id = session.connection.id.clone()
+    let connection_title = Connection.title(session.connection)
+    let count = entries.len()
+    for entry in entries {
+        let id = "t${app.next_transfer}"
+        app.next_transfer += 1
+        enqueue_transfer(mut app, Transfer {
+            id
+            name: entry.name.clone()
+            direction: "download"
+            local: std.path.join(dest, entry.name)
+            remote: entry.path.clone()
+            dir: entry.dir
+            size: entry.size
+            connection_id: connection_id.clone()
+            connection_title: connection_title.clone()
+        })
+    }
+    App.ok(mut app, "Queued $count items")
+}
+
 priv fn drag_distance(dx: f32, dy: f32) -> f32 {
     let ax = if dx < 0.0 { 0.0 - dx } else { dx }
     let ay = if dy < 0.0 { 0.0 - dy } else { dy }
@@ -1472,9 +1783,13 @@ priv fn settle_drag_links(mut app: App) needs { DragSys } {
 }
 
 priv fn begin_drag_out(mut app: App, path: str) needs { DragSys } {
-    let .Some(entry) = entry_at(app, path) else { return }
-    app.selected = entry.path.clone()
-    let items: Vec<DragItem> = [DragItem { name: entry.name.clone(), remote: entry.path.clone(), dir: entry.dir }]
+    if !path_picked(app.picked, path) { select_only(mut app, path) }
+    let chosen = selected_entries(app)
+    if chosen.len() == 0 { return }
+    let items: Vec<DragItem> = []
+    for entry in chosen {
+        items.push(DragItem { name: entry.name.clone(), remote: entry.path.clone(), dir: entry.dir })
+    }
     if drag_begin(items) {
         app.drag_started = true
     }
@@ -1557,7 +1872,7 @@ priv fn ask_forget(mut app: App, id: str) {
     }
     app.forget_id = id.clone()
     app.forget_open = true
-    app.menu.close()
+    close_menu(mut app)
 }
 
 priv fn connection_from_form(app: App, id: str, last_used_ns: i64) -> Connection needs { std.sys.Env } fails { Fail } {
@@ -1809,6 +2124,14 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             app.pump_armed = false
             poll_aws_login(mut app)
         },
+        .OpenAbout => app.about_open = true,
+        .CloseAbout => app.about_open = false,
+        .CheckUpdates => {
+            app.about_open = false
+            start_update_check(mut app, true)
+        }
+        .InstallUpdate => start_update_install(mut app),
+        .DismissUpdate => app.update_open = false,
         .Nickname(v) => app.nickname = v,
         .Host(v) => app.host = v,
         .Port(v) => app.port = v,
@@ -1892,9 +2215,9 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         }
         .Open(path) => go_remote(mut app, path),
         .Select(path) => {
-            if app.selected == path {
+            if app.picked.len() == 1 && app.selected == path {
                 let .Some(entry) = selected_entry(app.clone()) else {
-                    app.selected = path
+                    select_only(mut app, path)
                     pump_queue(mut app, mut cmds)
                     return
                 }
@@ -1902,8 +2225,16 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                     go_remote(mut app, entry.path)
                 }
             } else {
-                app.selected = path
+                select_only(mut app, path)
             }
+        }
+        .SelectToggle(path) => {
+            app.picked = toggle_pick(app.picked.clone(), path)
+            app.selected = pick_anchor(app.picked.clone(), path)
+        }
+        .SelectRange(path) => {
+            app.picked = range_pick(visible_rows(app), app.selected.clone(), path)
+            if app.selected.len() == 0 { app.selected = path }
         }
         .ToggleExpand(path) => toggle_expand(mut app, path),
         .ExpandSelected => expand_selected(mut app),
@@ -1939,12 +2270,13 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         }
         .Download => {
             let .Some(_) = app.session.clone() else { return }
-            let .Some(entry) = selected_entry(app.clone()) else {
+            let entries = selected_entries(app.clone())
+            if entries.len() == 0 {
                 App.fail(mut app, "select a file or folder to download")
                 pump_queue(mut app, mut cmds)
                 return
             }
-            queue_download(mut app, entry)
+            queue_downloads(mut app, entries)
         }
         .Upload => {
             let .Some(_) = app.session.clone() else { return }
@@ -1969,7 +2301,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             start_remote(mut app, session, "mkdir", "Creating folder...")
         }
         .Delete => {
-            let .Some(_) = selected_entry(app.clone()) else {
+            if selected_entries(app.clone()).len() == 0 {
                 App.fail(mut app, "select an item to delete")
                 return
             }
@@ -1997,22 +2329,47 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .ContextAt(path, x, y) => open_file_menu(mut app, path, x, y),
         .HistoryContext(id) => open_history_menu(mut app, id, app.menu_x, app.menu_y),
         .HistoryContextAt(id, x, y) => open_history_menu(mut app, id, x, y),
-        .CloseMenu => {
-            app.menu.close()
-            app.menu_kind = ""
-            app.menu_connection = ""
+        .CloseMenu => close_menu(mut app),
+        .MenuHover(index) => {
+            if !app.menu.open || app.menu_kind.len() > 0 || app.menu_connection.len() > 0 { return }
+            let entries = browser_menu_entries(entry_at(app, app.menu_path))
+            if browser_menu_id(entries, index) == "openwith" {
+                open_with_submenu(mut app)
+            } else if app.menu_sub.len() > 0 {
+                app.menu_sub = ""
+            }
+        }
+        .MenuSubPick(index) => {
+            let entries = open_with_menu_entries(app.menu_apps.clone())
+            let action = browser_menu_id(entries, index)
+            let .Some(entry) = entry_at(app, app.menu_path) else {
+                close_menu(mut app)
+                App.fail(mut app, "select a file or folder")
+                return
+            }
+            if action == "openwith-other" {
+                app.open_app = ""
+                close_menu(mut app)
+                start_fetch(mut app, entry, "openwith")
+            } else if open_with_app_index(action) is .Some(app_index) {
+                if app_index >= app.menu_apps.len() {
+                    close_menu(mut app)
+                    return
+                }
+                app.open_app = app.menu_apps[app_index].path.clone()
+                close_menu(mut app)
+                start_fetch(mut app, entry, "openwith")
+            }
         }
         .MenuPick(index) => {
             if app.menu_kind == "path" {
                 let entries = path_menu_entries(app.cwd)
                 let path = browser_menu_id(entries, index)
-                app.menu.close()
-                app.menu_kind = ""
+                close_menu(mut app)
                 if path.len() > 0 && path != app.cwd { go_remote(mut app, path) }
             } else if app.menu_kind == "header" {
                 let action = browser_menu_id(header_menu_entries(app.show_hidden), index)
-                app.menu.close()
-                app.menu_kind = ""
+                close_menu(mut app)
                 if action == "hidden" {
                     app.show_hidden = !app.show_hidden
                     show_count(mut app)
@@ -2020,9 +2377,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             } else if app.menu_connection.len() > 0 {
                 let id = app.menu_connection.clone()
                 let action = browser_menu_id(connection_menu_entries(), index)
-                app.menu.close()
-                app.menu_kind = ""
-                app.menu_connection = ""
+                close_menu(mut app)
                 if action == "connect" {
                     reconnect(mut app, id)
                 } else if action == "edit" {
@@ -2034,7 +2389,12 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 }
             } else {
                 let entries = browser_menu_entries(entry_at(app, app.menu_path))
-                apply_menu_action(mut app, browser_menu_id(entries, index))
+                let action = browser_menu_id(entries, index)
+                if action == "openwith" {
+                    open_with_submenu(mut app)
+                } else {
+                    apply_menu_action(mut app, action)
+                }
             }
         }
         .RenameName(v) => app.rename_name = v,
@@ -2065,7 +2425,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             App.ok(mut app, "AWS login cancelled")
         }
         .DragBegan(path) => {
-            app.selected = path.clone()
+            if !path_picked(app.picked, path) { select_only(mut app, path) }
             app.drag_path = path
             app.drag_started = false
         }
@@ -2413,7 +2773,17 @@ priv fn draw_status(app: App, mut v: ui.View<Msg>) {
         } else {
             "${History.filtered(app.history, app.query).len()} connections · ${Queue.summary(app.queue)}"
         }
-        v.text("status-count", right, v.style(ui.Style { color: .Some(t.muted) }))
+        v.row("status-right", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text("status-count", right, v.style(ui.Style { color: .Some(t.muted) }))
+            let version_st = v.style(ui.Style {
+                color: .Some(t.muted)
+                font: ui.Font.sized(12.0, 0)
+                pad: ui.Insets.xy(4.0, 2.0)
+                radius: 4.0
+                bg: .Some(ui.Color.clear())
+            })
+            v.button_box("about-version", "Preen ${app_version()}", .Hug, .Hug, version_st, .OpenAbout)
+        }
     }
 }
 
@@ -2436,7 +2806,7 @@ pub fn App.draw(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
             draw_status(app.clone(), mut v)
         }
         draw_overlays(app.clone(), mut v)
-        if !app.connect_open && !app.login_open && !app.menu.open && !app.rename_open && !app.delete_open && !app.info_open && !app.mkdir_open && !app.forget_open {
+        if !app.connect_open && !app.login_open && !app.menu.open && !app.rename_open && !app.delete_open && !app.info_open && !app.mkdir_open && !app.forget_open && !app.about_open && !app.update_open {
             if app.screen is .Browse || (app.screen is .Home && !opening_connection(app)) {
                 v.key(ui.KeyIn.Up, ui.Mods {}, .SelectUp)
                 v.key(ui.KeyIn.Down, ui.Mods {}, .SelectDown)
@@ -2446,13 +2816,15 @@ pub fn App.draw(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
                 v.key(ui.KeyIn.Right, ui.Mods {}, .ExpandSelected)
                 v.key(ui.KeyIn.Left, ui.Mods {}, .CollapseSelected)
                 v.key(ui.KeyIn.Down, ui.Mods { cmd: true }, .OpenSelected)
+                v.key(ui.KeyIn.Backspace, ui.Mods { cmd: true }, .Delete)
+                v.key(ui.KeyIn.Delete, ui.Mods { cmd: true }, .Delete)
             }
         }
     }
     let view_w = app.view_w
     let view_h = app.view_h
     v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
-        if menu_import_pending() {
+        if menu_action_pending() {
             .Send(.Pump)
         } else if ev.rect.w != view_w || ev.rect.h != view_h {
             .Send(.ViewSize(ev.rect.w, ev.rect.h))
@@ -2473,9 +2845,99 @@ priv fn attach_file_context(mut v: ui.View<Msg>, path: str) {
     })
 }
 
+priv fn menu_panel_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    let t = ui.Theme.light()
+    v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.all(4.0)
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.24
+    })
+}
+
+priv fn draw_menu_rows(entries: Vec<ui.kit.MenuEntry>, submenu: bool, sub_open: bool, mut v: ui.View<Msg>) {
+    let t = ui.Theme.light()
+    for i in 0..entries.len() {
+        match entries[i].clone() {
+            ui.kit.MenuEntry.Separator => {
+                ui.kit.divider_h(mut v, "menu-sep-$i", .Light)
+            }
+            ui.kit.MenuEntry.SectionHeader { label } => {
+                v.text("menu-head-$i", label, v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.xy(8.0, 4.0) }))
+            }
+            ui.kit.MenuEntry.Action { id, label, shortcut, disabled, destructive } => {
+                let fg = if destructive { error_ink() } else if disabled { t.muted } else { t.text }
+                let item_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, 0)
+                    pad: ui.Insets.xy(8.0, 5.0)
+                    radius: 4.0
+                    bg: .Some(ui.Color.clear())
+                    color: .Some(fg)
+                })
+                if disabled {
+                    v.text("menu-item-$i", label, item_st)
+                } else if shortcut.len() > 0 {
+                    let pick = if submenu { Msg.MenuSubPick(i.to_u32()) } else { Msg.MenuPick(i.to_u32()) }
+                    v.row("menu-item-$i", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: item_st }) { mut v =>
+                        v.text("menu-label-$i", label, v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(13.0, 0) }))
+                        v.spacer("menu-gap-$i", .Fill, .Fixed { pt: 0.0 })
+                        v.text("menu-mark-$i", shortcut, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, 0) }))
+                    }
+                    v.on_click(pick)
+                    if !submenu {
+                        let hover_id = id.clone()
+                        let already = sub_open
+                        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
+                            if ev.kind is .Move {
+                                if hover_id == "openwith" && already { .Pass } else { .Send(.MenuHover(i.to_u32())) }
+                            } else {
+                                .Pass
+                            }
+                        })
+                    }
+                } else {
+                    let pick = if submenu { Msg.MenuSubPick(i.to_u32()) } else { Msg.MenuPick(i.to_u32()) }
+                    v.button_box("menu-item-$i", label, .Fill, .Fixed { pt: 28.0 }, item_st, pick)
+                    if !submenu {
+                        let hover_id = id.clone()
+                        let already = sub_open
+                        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
+                            if ev.kind is .Move {
+                                if hover_id != "openwith" && !already { .Pass } else { .Send(.MenuHover(i.to_u32())) }
+                            } else {
+                                .Pass
+                            }
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_menu_panel(key: str, left: f32, top: f32, width: f32, entries: Vec<ui.kit.MenuEntry>, submenu: bool, sub_open: bool, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("$key-top", .Fixed { pt: 0.0 }, .Fixed { pt: top })
+        v.row("$key-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.spacer("$key-left", .Fixed { pt: left }, .Fixed { pt: 0.0 })
+            let panel_st = menu_panel_style(mut v)
+            v.col("$key-panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
+                draw_menu_rows(entries, submenu, sub_open, mut v)
+            }
+            v.spacer("$key-right", .Fill, .Fixed { pt: 0.0 })
+        }
+        v.spacer("$key-bottom", .Fill, .Fixed { pt: 0.0 })
+    }
+}
+
 priv fn draw_menu(app: App, entries: Vec<ui.kit.MenuEntry>, mut v: ui.View<Msg>) {
     if !app.menu.open || entries.len() == 0 { return }
-    let t = ui.Theme.light()
     let width: f32 = if app.menu_kind == "path" { 280.0 } else { 200.0 }
     let height = menu_height(entries)
     let (left, top) = menu_origin(app.menu_x, app.menu_y, width, height, app.view_w, app.view_h, app.menu_align_end)
@@ -2490,52 +2952,14 @@ priv fn draw_menu(app: App, entries: Vec<ui.kit.MenuEntry>, mut v: ui.View<Msg>)
         v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
         v.on_click(.CloseMenu)
         v.decorative()
-        v.col("menu-frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.spacer("menu-top", .Fixed { pt: 0.0 }, .Fixed { pt: top })
-            v.row("menu-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                v.spacer("menu-left", .Fixed { pt: left }, .Fixed { pt: 0.0 })
-                let panel_st = v.style(ui.Style {
-                    overlay: true
-                    blocks_input: true
-                    bg: .Some(t.surface)
-                    border_w: 1.0
-                    border: .Some(t.border)
-                    radius: 6.0
-                    pad: ui.Insets.all(4.0)
-                    shadow_blur: 14.0
-                    shadow_dy: 6.0
-                    shadow_alpha: 0.24
-                })
-                v.col("menu-panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
-                    for i in 0..entries.len() {
-                        match entries[i].clone() {
-                            ui.kit.MenuEntry.Separator => {
-                                ui.kit.divider_h(mut v, "menu-sep-$i", .Light)
-                            }
-                            ui.kit.MenuEntry.SectionHeader { label } => {
-                                v.text("menu-head-$i", label, v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.xy(8.0, 4.0) }))
-                            }
-                            ui.kit.MenuEntry.Action { id: _, label, shortcut: _, disabled, destructive } => {
-                                let fg = if destructive { error_ink() } else if disabled { t.muted } else { t.text }
-                                let item_st = v.style(ui.Style {
-                                    font: ui.Font.sized(13.0, 0)
-                                    pad: ui.Insets.xy(8.0, 5.0)
-                                    radius: 4.0
-                                    bg: .Some(ui.Color.clear())
-                                    color: .Some(fg)
-                                })
-                                if disabled {
-                                    v.text("menu-item-$i", label, item_st)
-                                } else {
-                                    v.button_box("menu-item-$i", label, .Fill, .Fixed { pt: 28.0 }, item_st, Msg.MenuPick(i.to_u32()))
-                                }
-                            }
-                        }
-                    }
-                }
-                v.spacer("menu-right", .Fill, .Fixed { pt: 0.0 })
-            }
-            v.spacer("menu-bottom", .Fill, .Fixed { pt: 0.0 })
+        draw_menu_panel("menu-frame", left, top, width, entries.clone(), false, app.menu_sub == "openwith", mut v)
+        if app.menu_sub == "openwith" {
+            let sub = open_with_menu_entries(app.menu_apps.clone())
+            let sub_w: f32 = 220.0
+            let sub_h = menu_height(sub)
+            let row_y = menu_row_top(entries, 1)
+            let (sub_x, sub_y) = submenu_origin(left, top, width, row_y, sub_w, sub_h, app.view_w, app.view_h)
+            draw_menu_panel("openwith-frame", sub_x, sub_y, sub_w, sub, true, true, mut v)
         }
     }
 }
@@ -2561,8 +2985,9 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     }
     ui.kit.dialog(mut v, "delete-dialog", app.delete_open, "Delete", .Light, .CancelDelete) { mut v =>
         let t = ui.Theme.light()
-        let name = if selected_entry(app) is .Some(entry) { entry.name.clone() } else { "this item" }
-        v.text("delete-copy", "Delete $name from the server?", v.style(ui.Style { color: .Some(t.text) }))
+        let items = selected_entries(app)
+        let name = if items.len() == 1 { items[0].name.clone() } else { "" }
+        v.text("delete-copy", delete_prompt(items.len(), name), v.style(ui.Style { color: .Some(t.text) }))
         v.row("delete-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             kit_btn(mut v, "delete-cancel", "Cancel", .Secondary, false, .CancelDelete)
             kit_btn(mut v, "delete-ok", "Delete", .Primary, false, .ConfirmDelete)
@@ -2598,6 +3023,24 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
         v.row("forget-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             kit_btn(mut v, "forget-cancel", "Cancel", .Secondary, false, .CancelForget)
             kit_btn(mut v, "forget-ok", "Remove", .Primary, false, .ConfirmForget)
+        }
+    }
+    ui.kit.dialog(mut v, "about-dialog", app.about_open, "About Preen", .Light, .CloseAbout) { mut v =>
+        let t = ui.Theme.light()
+        v.text("about-name", "Preen", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, ui.FACE_BOLD) }))
+        labeled_info(mut v, "about-version", "Version", app_version())
+        v.row("about-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "about-updates", "Check for Updates", .Secondary, false, .CheckUpdates)
+            kit_btn(mut v, "about-close", "Close", .Primary, false, .CloseAbout)
+        }
+    }
+    ui.kit.dialog(mut v, "update-dialog", app.update_open, "Update Preen", .Light, .DismissUpdate) { mut v =>
+        let t = ui.Theme.light()
+        let note = if app.update_note.len() == 0 { "A newer Preen is available." } else { app.update_note.clone() }
+        v.text("update-copy", note, v.style(ui.Style { color: .Some(t.text) }))
+        v.row("update-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            kit_btn(mut v, "update-later", "Later", .Secondary, false, .DismissUpdate)
+            kit_btn(mut v, "update-install", "Install", .Primary, false, .InstallUpdate)
         }
     }
     ui.kit.dialog(mut v, "login-dialog", app.login_open, "AWS Login", .Light, .CancelLogin) { mut v =>
@@ -2902,7 +3345,7 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             for i in 0..rows.len() {
                 let row = rows[i].clone()
                 let e = row.entry.clone()
-                let selected = e.path == app.selected
+                let selected = path_picked(app.picked, e.path) || e.path == app.selected
                 let row_bg = if selected {
                     select_bg
                 } else if i % 2 == 0 {
@@ -2931,12 +3374,17 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys } {
                     v.text_box("ext", extension_label(e.name.clone(), e.dir), .Fixed { pt: 80.0 }, .Hug, v.style(ui.Style { color: .Some(meta_color) }))
                 }
                 let open_path = e.path.clone()
+                let click_path = e.path.clone()
                 let open_dir = e.dir
                 let twist_end = indent + 22.0
                 v.on_click(Msg.Select(e.path.clone()))
                 v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move ev| {
                     if ev.kind is .Down { button: .Left, clicks } {
-                        if clicks >= 2 && open_dir && ev.x >= twist_end {
+                        if ev.mods.cmd && !ev.mods.shift {
+                            .Send(.SelectToggle(click_path.clone()))
+                        } else if ev.mods.shift {
+                            .Send(.SelectRange(click_path.clone()))
+                        } else if clicks >= 2 && open_dir && ev.x >= twist_end {
                             .Send(.Open(open_path.clone()))
                         } else {
                             .Pass

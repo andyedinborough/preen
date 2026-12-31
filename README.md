@@ -18,9 +18,11 @@ It keeps one list of connection history, browses remote folders with native file
 - Folder tree with Filename, Size, Modified, and Extension columns
 - Dotfiles stay hidden until Hidden Files is turned on
 - Native file and folder icons
-- Right-click menu to open, edit, download, rename, delete, and inspect files
+- Right-click menu to open, open with a listed app or Other..., edit, download, rename, delete, and inspect files
+- Click, Command-click, and Shift-click select one or more files and folders
 - Spacebar Quick Look preview for the selected file
 - Command-Down opens the selected folder or file
+- Command-Delete deletes the selected files and folders
 
 ## Requirements
 
@@ -48,7 +50,7 @@ sh scripts/install.sh
 open ~/Applications/Preen.app
 ```
 
-`scripts/install.sh` packages the app if `dist/Preen.app` is missing, quits a running Preen, and copies the bundle to `~/Applications/Preen.app`. Pass another folder to install somewhere else, such as `/Applications`.
+`scripts/install.sh` always builds a fresh release package, quits a running Preen, and copies the bundle to `~/Applications/Preen.app`. Pass another folder to install somewhere else, such as `/Applications`.
 
 The Mac app bundle uses the Preen icon. On Windows, `blood build` embeds that icon in `preen.exe`.
 
@@ -62,7 +64,7 @@ blood build --release -o preen.exe
 
 ## Releases
 
-Tagged versions publish Mac and Windows builds from GitHub Actions. Download the latest archive from the repository Releases page.
+Tagged versions publish Mac and Windows builds from GitHub Actions. Download the latest archive from the repository Releases page. Preen checks that page for a newer release, and About shows the version of the running app.
 
 ## Data
 

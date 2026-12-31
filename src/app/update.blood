@@ -1,0 +1,366 @@
+namespace preen
+
+@derive(std.Json, Eq)
+pub struct ReleaseAsset {
+    pub name: str = ""
+    pub browser_download_url: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct GithubRelease {
+    pub tag_name: str = ""
+    pub assets: Vec<ReleaseAsset> = []
+}
+
+@derive(std.Json, Eq)
+pub struct UpdateCheck {
+    pub ok: bool = false
+    pub message: str = ""
+    pub current: str = ""
+    pub latest: str = ""
+    pub newer: bool = false
+    pub url: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct UpdateStage {
+    pub ok: bool = false
+    pub message: str = ""
+    pub staged: str = ""
+    pub dest: str = ""
+}
+
+pub fn normalize_version(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.starts_with("v") || trimmed.starts_with("V") {
+        if trimmed.len() < 2 { return "" }
+        let rest: view str = trimmed[1..trimmed.len()]
+        return rest.to_owned()
+    }
+    trimmed
+}
+
+priv fn version_part(text: str, index: u64) -> u64 {
+    let parts = text.split(".")
+    if index >= parts.len() { return 0 }
+    std.num.parse_u64(parts[index].trim()) ?? 0
+}
+
+pub fn version_newer(latest: str, current: str) -> bool {
+    let left = normalize_version(latest)
+    let right = normalize_version(current)
+    if left.len() == 0 || right.len() == 0 { return false }
+    let n = std.num.max(left.split(".").len(), right.split(".").len())
+    for i in 0..n {
+        let a = version_part(left, i)
+        let b = version_part(right, i)
+        if a > b { return true }
+        if a < b { return false }
+    }
+    false
+}
+
+pub fn update_asset_name() -> str {
+    if std.os.target() is .Windows { "preen-windows-x86_64.zip" } else { "preen-macos-arm64.zip" }
+}
+
+pub fn allowed_update_url(url: str) -> bool {
+    url.starts_with("https://github.com/andyedinborough/preen/releases/download/")
+}
+
+pub fn parse_release(text: str) -> GithubRelease fails { Fail } {
+    std.json.decode(text) catch {
+        std.json.Bad { .. } => fail Fail.of("GitHub release data is not valid")
+    }
+}
+
+pub fn release_download_url(release: GithubRelease) -> str {
+    let want = update_asset_name()
+    for asset in release.assets {
+        if asset.name == want && allowed_update_url(asset.browser_download_url) {
+            return asset.browser_download_url.clone()
+        }
+    }
+    ""
+}
+
+priv fn update_curl_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    std.sys.which("curl", .AllowScripts) ?? fail Fail.of("curl is not installed")
+}
+
+priv fn run_update_curl(args: Vec<str>, max_secs: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let cmd = std.sys.command(update_curl_bin()?)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, max_secs * 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("curl failed to start")
+    }
+    if out.timed_out { fail Fail.of("The update request timed out") }
+    if !succeeded(out.status) {
+        let detail = if out.stderr.trim().len() > 0 { out.stderr.trim() } else { "GitHub request failed" }
+        fail Fail.of(detail)
+    }
+    out.stdout
+}
+
+pub fn fetch_latest_release() -> GithubRelease needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let agent = "Preen/${app_version()}"
+    let args: Vec<str> = [
+        "-fsSL",
+        "--max-time",
+        "20",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-A",
+        agent,
+        "https://api.github.com/repos/andyedinborough/preen/releases/latest"
+    ]
+    parse_release(run_update_curl(args, 25)?)?
+}
+
+pub fn check_for_update() -> UpdateCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let current = app_version()
+    match (try fetch_latest_release()) {
+        .Ok(release) => {
+            let latest = normalize_version(release.tag_name)
+            let url = release_download_url(release)
+            if latest.len() == 0 {
+                return UpdateCheck { ok: false, message: "GitHub did not report a release version", current }
+            }
+            if url.len() == 0 {
+                return UpdateCheck { ok: false, message: "The latest release has no download for this computer", current, latest }
+            }
+            UpdateCheck {
+                ok: true
+                current: current.clone()
+                latest: latest.clone()
+                newer: version_newer(latest, current)
+                url
+            }
+        }
+        .Err(e) => UpdateCheck { ok: false, message: e.message, current }
+    }
+}
+
+pub fn write_update_check(path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let result = check_for_update()
+    std.sys.write_text(path, std.json.encode(result)) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write the update check")
+    }
+}
+
+pub fn read_update_check(path: str) -> Option<UpdateCheck> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    match (try std.json.decode<UpdateCheck>(text)) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+pub fn update_destination() -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let exe = self_exe()?
+    if std.os.target() is .MacOs {
+        let marker = "/Preen.app/Contents/MacOS/Preen"
+        if exe.ends_with(marker) {
+            let end = exe.len() - "/Contents/MacOS/Preen".len()
+            let bundle: view str = exe[0..end]
+            return bundle.to_owned()
+        }
+        let home = std.sys.Env.var("HOME") ?? fail Fail.of("HOME is not set")
+        return std.path.join(std.path.join(home, "Applications"), "Preen.app")
+    }
+    exe
+}
+
+priv fn clear_dir(path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if present {
+        let cmd = if std.os.target() is .Windows { std.sys.command("cmd") } else { std.sys.command("/bin/rm") }
+        if std.os.target() is .Windows {
+            std.sys.arg(mut cmd, "/C")
+            std.sys.arg(mut cmd, "rmdir")
+            std.sys.arg(mut cmd, "/S")
+            std.sys.arg(mut cmd, "/Q")
+            std.sys.arg(mut cmd, path)
+        } else {
+            std.sys.arg(mut cmd, "-rf")
+            std.sys.arg(mut cmd, path)
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail Fail.of("could not clear the update folder")
+        }
+        if !succeeded(out.status) { fail Fail.of("could not clear the update folder") }
+    }
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not create the update folder")
+    }
+}
+
+priv fn download_update(url: str, zip_path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    if !allowed_update_url(url) { fail Fail.of("The update download is not a Preen release") }
+    let agent = "Preen/${app_version()}"
+    let args: Vec<str> = ["-fL", "--max-time", "180", "-A", agent, "-o", zip_path.clone(), url.clone()]
+    let _ = run_update_curl(args, 190)?
+}
+
+priv fn extract_update(zip_path: str, stage: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Fail } {
+    clear_dir(stage)?
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("tar")
+        std.sys.arg(mut cmd, "-xf")
+        std.sys.arg(mut cmd, zip_path)
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, stage)
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail Fail.of("could not unpack the update")
+        }
+        if !succeeded(out.status) { fail Fail.of("could not unpack the update") }
+        let exe = std.path.join(stage, "preen.exe")
+        let present = std.sys.Fs.exists(exe) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !present { fail Fail.of("The update archive did not contain preen.exe") }
+        return exe
+    }
+    let cmd = std.sys.command("/usr/bin/ditto")
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "-k")
+    std.sys.arg(mut cmd, zip_path)
+    std.sys.arg(mut cmd, stage)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not unpack the update")
+    }
+    if !succeeded(out.status) { fail Fail.of("could not unpack the update") }
+    let app = std.path.join(stage, "Preen.app")
+    let bin = std.path.join(std.path.join(app, "Contents/MacOS"), "Preen")
+    let present = std.sys.Fs.exists(bin) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { fail Fail.of("The update archive did not contain Preen.app") }
+    app
+}
+
+pub fn stage_update(url: str) -> UpdateStage needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match (try stage_update_inner(url)) {
+        .Ok(done) => done
+        .Err(e) => UpdateStage { ok: false, message: e.message }
+    }
+}
+
+priv fn stage_update_inner(url: str) -> UpdateStage needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let dir = ensure_work_dir()?
+    let zip_path = std.path.join(dir, "preen-update.zip")
+    let stage = std.path.join(dir, "update-stage")
+    download_update(url, zip_path)?
+    let staged = extract_update(zip_path, stage)?
+    let dest = update_destination()?
+    UpdateStage { ok: true, staged, dest }
+}
+
+pub fn write_update_stage(url: str, path: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let result = stage_update(url)
+    std.sys.write_text(path, std.json.encode(result)) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write the update result")
+    }
+}
+
+pub fn read_update_stage(path: str) -> Option<UpdateStage> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !present { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    match (try std.json.decode<UpdateStage>(text)) {
+        .Ok(found) => .Some(found)
+        .Err(_) => .None
+    }
+}
+
+priv fn write_helper(text: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let dir = ensure_work_dir()?
+    let path = std.path.join(dir, name)
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not write the update helper")
+    }
+    path
+}
+
+pub fn launch_update_helper(staged: str, dest: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let pid = std.os.current_pid()
+    if std.os.target() is .Windows {
+        let script = "param([int]$$PidToWait, [string]$$Source, [string]$$Dest)\r\nWait-Process -Id $$PidToWait -ErrorAction SilentlyContinue\r\nStart-Sleep -Milliseconds 400\r\nCopy-Item -Force $$Source $$Dest\r\nStart-Process $$Dest\r\n"
+        let path = write_helper(script, "preen-update.ps1")?
+        let cmd = std.sys.command("powershell")
+        std.sys.arg(mut cmd, "-NoProfile")
+        std.sys.arg(mut cmd, "-ExecutionPolicy")
+        std.sys.arg(mut cmd, "Bypass")
+        std.sys.arg(mut cmd, "-File")
+        std.sys.arg(mut cmd, path)
+        std.sys.arg(mut cmd, "$pid")
+        std.sys.arg(mut cmd, staged)
+        std.sys.arg(mut cmd, dest)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+            std.sys.IoError { .. } => fail Fail.of("could not start the update helper")
+        }
+        release_update_child(std.sys.IoChild.detach(move child))?
+        return
+    }
+    let script = "#!/bin/sh\nset -eu\npid=$$1\nsrc=$$2\ndest=$$3\nwhile /bin/kill -0 \"$$pid\" 2>/dev/null; do sleep 0.2; done\nparent=$$(dirname \"$$dest\")\nmkdir -p \"$$parent\"\nrm -rf \"$$dest\"\n/usr/bin/ditto \"$$src\" \"$$dest\"\n/usr/bin/xattr -dr com.apple.quarantine \"$$dest\" >/dev/null 2>&1 || true\n/usr/bin/open \"$$dest\"\n"
+    let path = write_helper(script, "preen-update.sh")?
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "755")
+    std.sys.arg(mut chmod, path)
+    let marked = std.sys.Process.run_status(chmod) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not mark the update helper executable")
+    }
+    if !succeeded(marked.status) { fail Fail.of("could not mark the update helper executable") }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "$pid")
+    std.sys.arg(mut cmd, staged)
+    std.sys.arg(mut cmd, dest)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not start the update helper")
+    }
+    release_update_child(std.sys.IoChild.detach(move child))?
+}
+
+priv fn release_update_child(move detached: Result<u32, std.sys.IoDetachError>) -> () needs { std.sys.Process } fails { Fail } {
+    match move detached {
+        .Ok(_) => (),
+        .Err(err) => abort_update_child(move err)?
+    }
+}
+
+priv fn abort_update_child(move err: std.sys.IoDetachError) -> () needs { std.sys.Process } fails { Fail } {
+    std.sys.IoChild.abort(move err.child)
+    fail Fail.of("could not start the update")
+}
+
+pub fn start_update_job(kind: str, arg: str, result_path: str) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let exe = self_exe()?
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, kind)
+    if arg.len() > 0 { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, result_path)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { detached: true, stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not start the update")
+    }
+    let pid = std.sys.IoChild.pid(child)
+    release_update_child(std.sys.IoChild.detach(move child))?
+    pid
+}

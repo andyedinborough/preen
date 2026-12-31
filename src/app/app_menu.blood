@@ -4,6 +4,43 @@ pub extern service MenuSys {
     fn install() -> i32 = "preen_menu_install"
     fn pending() -> i32 = "preen_menu_import_pending"
     fn take_import() -> i32 = "preen_menu_take_import"
+    fn about_pending() -> i32 = "preen_menu_about_pending"
+    fn take_about() -> i32 = "preen_menu_take_about"
+    fn update_pending() -> i32 = "preen_menu_update_pending"
+    fn take_update() -> i32 = "preen_menu_take_update"
+    fn list_apps(name: [u8], mut out: [u8]) -> i32 = "preen_menu_list_apps"
+    fn choose_app(mut out: [u8]) -> i32 = "preen_menu_choose_app"
+}
+
+/// An application that can open a file.
+@derive(Eq)
+pub struct OpenApp {
+    pub name: str
+    pub path: str
+}
+
+pub fn parse_open_apps(text: str) -> Vec<OpenApp> {
+    let out: Vec<OpenApp> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 2 { continue }
+        let name = parts[0].clone()
+        let path = parts[1].clone()
+        if name.len() == 0 || path.len() == 0 { continue }
+        out.push(OpenApp { name, path })
+    }
+    out
+}
+
+pub fn list_open_apps(name: str) -> Vec<OpenApp> needs { MenuSys } {
+    let input = std.bytes.of_str(name)
+    let buf = Vec.filled<u8>(32768, 0)
+    let n = MenuSys.list_apps(input, mut buf)
+    if n <= 0 { return [] }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) catch {
+        std.Malformed { .. } => return []
+    }
+    parse_open_apps(text)
 }
 
 pub fn menu_install() needs { MenuSys } {
@@ -16,4 +53,24 @@ pub fn menu_import_pending() -> bool needs { MenuSys } {
 
 pub fn menu_take_import() -> bool needs { MenuSys } {
     MenuSys.take_import() != 0
+}
+
+pub fn menu_about_pending() -> bool needs { MenuSys } {
+    MenuSys.about_pending() != 0
+}
+
+pub fn menu_take_about() -> bool needs { MenuSys } {
+    MenuSys.take_about() != 0
+}
+
+pub fn menu_update_pending() -> bool needs { MenuSys } {
+    MenuSys.update_pending() != 0
+}
+
+pub fn menu_take_update() -> bool needs { MenuSys } {
+    MenuSys.take_update() != 0
+}
+
+pub fn menu_action_pending() -> bool needs { MenuSys } {
+    menu_import_pending() || menu_about_pending() || menu_update_pending()
 }

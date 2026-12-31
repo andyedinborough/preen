@@ -17,7 +17,13 @@ cp "$bin" "$app/Contents/MacOS/Preen"
 chmod +x "$app/Contents/MacOS/Preen"
 cp "$root/assets/Preen.icns" "$app/Contents/Resources/Preen.icns"
 
-cat > "$app/Contents/Info.plist" <<'EOF'
+version=$(sed -n 's/^ *"\([0-9][^"]*\)"$/\1/p' "$root/src/app/version.blood" | head -n 1)
+if [ -z "$version" ]; then
+  echo "missing app version" >&2
+  exit 1
+fi
+
+cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -29,9 +35,9 @@ cat > "$app/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key>
   <string>dev.andyedinborough.preen</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>$version</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>$version</string>
   <key>CFBundleExecutable</key>
   <string>Preen</string>
   <key>CFBundleIconFile</key>

@@ -5,6 +5,24 @@ priv fn write_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoEr
 }
 
 priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Stdio } {
+    if args[0] == "update-check" && args.len() >= 2 {
+        match (try write_update_check(args[1].clone())) {
+            .Ok(_) => return 0
+            .Err(e) => {
+                write_line(e.message) ?? return 1
+                return 1
+            }
+        }
+    }
+    if args[0] == "update-stage" && args.len() >= 3 {
+        match (try write_update_stage(args[1].clone(), args[2].clone())) {
+            .Ok(_) => return 0
+            .Err(e) => {
+                write_line(e.message) ?? return 1
+                return 1
+            }
+        }
+    }
     if args[0] == "transfer" && args.len() >= 2 {
         return run_transfer_cli(args[1].clone())
     }
@@ -109,7 +127,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Stdio } {
             }
         }
     }
-    write_line("usage: preen [history | profiles | transfer JOB | remote JOB | sftp-ls HOST PORT USER [PATH] | s3-ls ACCESS REGION [ENDPOINT] [PATH] | s3-ls-profile PROFILE [PATH]]") ?? return 1
+    write_line("usage: preen [history | profiles | transfer JOB | remote JOB | update-check RESULT | update-stage URL RESULT | sftp-ls HOST PORT USER [PATH] | s3-ls ACCESS REGION [ENDPOINT] [PATH] | s3-ls-profile PROFILE [PATH]]") ?? return 1
     1
 }
 

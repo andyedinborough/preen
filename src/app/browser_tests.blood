@@ -127,3 +127,42 @@ test "connection icons distinguish sftp and s3" {
     assert connection_symbol("s3") == "cloud"
     assert connection_symbol("ftp") == "link"
 }
+
+test "cmd click toggles a path and shift click selects the visible range" {
+    let rows = browser_rows([
+        browser_sample("docs", true),
+        browser_sample("notes.txt", false),
+        browser_sample("readme.txt", false)
+    ], [], [], false, "")
+    let one = pick_only("/var/www/docs")
+    assert path_picked(one, "/var/www/docs")
+    assert !path_picked(one, "/var/www/notes.txt")
+    let added = toggle_pick(one, "/var/www/readme.txt")
+    assert added.len() == 2
+    assert path_picked(added, "/var/www/docs")
+    assert path_picked(added, "/var/www/readme.txt")
+    let removed = toggle_pick(added, "/var/www/docs")
+    assert removed.len() == 1
+    assert removed[0] == "/var/www/readme.txt"
+    assert pick_anchor(removed, "/var/www/docs") == "/var/www/readme.txt"
+    let ranged = range_pick(rows, "/var/www/docs", "/var/www/readme.txt")
+    assert ranged.len() == 3
+    assert ranged[0] == "/var/www/docs"
+    assert ranged[1] == "/var/www/notes.txt"
+    assert ranged[2] == "/var/www/readme.txt"
+    assert range_pick(rows, "", "/var/www/notes.txt").len() == 1
+    assert pick_only("").len() == 0
+}
+
+test "delete removes nested items first and names a multi-item confirmation" {
+    let ordered = deepest_first([
+        browser_sample("docs", true),
+        sample_at("pub", "/var/www/docs/pub", true),
+        browser_sample("notes.txt", false)
+    ])
+    assert ordered[0].path == "/var/www/docs/pub"
+    assert ordered[2].path == "/var/www/docs"
+    assert delete_prompt(1, "notes.txt") == "Delete notes.txt from the server?"
+    assert delete_prompt(3, "notes.txt") == "Delete 3 items from the server?"
+    assert delete_prompt(0, "") == "Delete this item from the server?"
+}

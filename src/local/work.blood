@@ -76,6 +76,50 @@ pub fn preview_local_file(path: str) -> u32 needs { std.sys.Process } fails { Fa
     pid
 }
 
+priv fn choose_open_app() -> Option<str> needs { MenuSys } fails { Fail } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = MenuSys.choose_app(mut buf)
+    if n == 0 { return .None }
+    if n < 0 { fail Fail.of("could not choose an application") }
+    let text = std.text.from_utf8(buf.slice(0, n.to_u64())) catch {
+        std.Malformed { .. } => fail Fail.of("could not choose an application")
+    }
+    if text.len() == 0 { fail Fail.of("could not choose an application") }
+    .Some(text)
+}
+
+pub fn open_local_file_in(path: str, app: str) needs { std.sys.Process } fails { Fail } {
+    if path.len() == 0 { fail Fail.of("nothing to open") }
+    if app.len() == 0 { fail Fail.of("choose an application") }
+    if !(std.os.target() is .MacOs) { fail Fail.of("Open with is not available on this computer") }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, app)
+    std.sys.arg(mut cmd, path)
+    let opened = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail Fail.of("could not open the file")
+    }
+    if !succeeded(opened.status) { fail Fail.of("could not open the file") }
+}
+
+pub fn open_local_file_with(path: str) -> bool needs { std.sys.Process, MenuSys } fails { Fail } {
+    if path.len() == 0 { fail Fail.of("nothing to open") }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("rundll32")
+        std.sys.arg(mut cmd, "shell32.dll,OpenAs_RunDLL")
+        std.sys.arg(mut cmd, path)
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail Fail.of("could not open the file")
+        }
+        if !succeeded(out.status) { fail Fail.of("could not open the file") }
+        return true
+    }
+    if !(std.os.target() is .MacOs) { fail Fail.of("Open with is not available on this computer") }
+    let .Some(app) = choose_open_app()? else { return false }
+    open_local_file_in(path, app)?
+    true
+}
+
 pub fn open_local_file(path: str) -> () needs { std.sys.Process } fails { Fail } {
     if path.len() == 0 { fail Fail.of("nothing to open") }
     if std.os.target() is .Windows {

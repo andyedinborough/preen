@@ -1,0 +1,5 @@
+namespace preen
+
+pub fn app_version() -> str {
+    "0.1.4"
+}

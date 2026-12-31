@@ -19,6 +19,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Stamp version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: sh scripts/stamp-version.sh "${GITHUB_REF_NAME#v}"
+
       - name: Install Blood
         run: |
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/blood-install.sh
@@ -46,6 +50,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Stamp version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash scripts/stamp-version.sh "${GITHUB_REF_NAME#v}"
 
       - name: Install LLVM
         shell: pwsh
@@ -90,6 +99,8 @@ jobs:
     needs: [macos, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -97,6 +108,7 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
           gh release upload "$GITHUB_REF_NAME" dist/preen-macos-arm64/preen-macos-arm64.zip dist/preen-windows-x86_64/preen-windows-x86_64.zip --clobber

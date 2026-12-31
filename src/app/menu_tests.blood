@@ -1,19 +1,21 @@
 namespace preen
 
-test "file menu includes open, edit, download, rename, delete, and info" {
+test "file menu includes open, open with, edit, download, rename, delete, and info" {
     let entries = browser_menu_entries(.Some(Entry { name: "notes.txt", path: "/notes.txt", dir: false }))
     assert browser_menu_id(entries, 0) == "open"
-    assert browser_menu_id(entries, 1) == "edit"
-    assert browser_menu_id(entries, 2) == "download"
-    assert browser_menu_id(entries, 4) == "rename"
-    assert browser_menu_id(entries, 5) == "delete"
-    assert browser_menu_id(entries, 7) == "info"
+    assert browser_menu_id(entries, 1) == "openwith"
+    assert browser_menu_id(entries, 2) == "edit"
+    assert browser_menu_id(entries, 3) == "download"
+    assert browser_menu_id(entries, 5) == "rename"
+    assert browser_menu_id(entries, 6) == "delete"
+    assert browser_menu_id(entries, 8) == "info"
 }
 
 test "folder menu skips edit and empty space offers folder actions" {
     let folder = browser_menu_entries(.Some(Entry { name: "docs", path: "/docs", dir: true }))
     assert browser_menu_id(folder, 0) == "open"
     assert browser_menu_id(folder, 1) == "download"
+    assert browser_menu_id(folder, 1) != "openwith"
     assert browser_menu_id(folder, 3) == "rename"
     let empty = browser_menu_entries(.None)
     assert browser_menu_id(empty, 0) == "upload"
@@ -47,6 +49,48 @@ test "edit watch notices a save by time or size" {
     assert !edit_changed(10, 4, 10, 4)
     assert edit_changed(10, 4, 11, 4)
     assert edit_changed(10, 4, 10, 8)
+}
+
+test "open with submenu lists apps and ends with Other" {
+    let apps: Vec<OpenApp> = [
+        OpenApp { name: "TextEdit", path: "/System/Applications/TextEdit.app" },
+        OpenApp { name: "Preview", path: "/System/Applications/Preview.app" },
+    ]
+    let entries = open_with_menu_entries(apps)
+    assert browser_menu_id(entries, 0) == "openwith-0"
+    assert browser_menu_id(entries, 1) == "openwith-1"
+    assert browser_menu_id(entries, 2) == "openwith-other"
+    assert open_with_app_index("openwith-1") == .Some(1)
+    assert open_with_app_index("openwith-other") == .None
+    let empty = open_with_menu_entries([])
+    assert browser_menu_id(empty, 0) == "openwith-other"
+}
+
+test "open with app list keeps name and path" {
+    let apps = parse_open_apps("TextEdit\t/System/Applications/TextEdit.app\nPreview\t/System/Applications/Preview.app\n")
+    assert apps.len() == 2
+    assert apps[0].name == "TextEdit"
+    assert apps[1].path == "/System/Applications/Preview.app"
+}
+
+test "mac lists applications that can open a text file" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { MenuSys } {
+        let apps = list_open_apps("notes.txt")
+        assert apps.len() > 0
+        assert apps[0].name.len() > 0
+        assert apps[0].path.ends_with(".app")
+    }
+}
+
+test "submenu opens beside the open with row and stays inside the window" {
+    let entries = browser_menu_entries(.Some(Entry { name: "notes.txt", path: "/notes.txt", dir: false }))
+    assert menu_row_top(entries, 1) == 34.0
+    let (x, y) = submenu_origin(40.0, 80.0, 200.0, 34.0, 220.0, 92.0, 1080.0, 720.0)
+    assert x == 236.0
+    assert y == 114.0
+    let (flipped, _) = submenu_origin(900.0, 80.0, 200.0, 34.0, 220.0, 92.0, 1080.0, 720.0)
+    assert flipped == 684.0
 }
 
 test "menu opens on its anchor and stays inside the window" {

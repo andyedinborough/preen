@@ -1,6 +1,6 @@
 Package {
     name: "preen"
-    version: "0.1.0"
+    version: "0.1.4"
     entry: "preen.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random]
