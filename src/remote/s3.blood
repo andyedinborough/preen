@@ -113,9 +113,11 @@ pub fn s3_host(target: S3Target, bucket: str) -> (str, str, str) {
         (url_base, host, path)
     } else {
         let aws_region = if target.aws_region.len() == 0 { "us-east-1" } else { target.aws_region.clone() }
-        if bucket.len() == 0 {
+        // AWS wildcard certificates match one DNS label, so a dotted bucket cannot use virtual-hosted HTTPS.
+        if bucket.len() == 0 || bucket.contains(".") {
             let host = "s3.$aws_region.amazonaws.com"
-            ("https://$host", host, "/")
+            let path = if bucket.len() == 0 { "/" } else { "/$bucket" }
+            ("https://$host", host, path)
         } else {
             let host = "$bucket.s3.$aws_region.amazonaws.com"
             ("https://$host", host, "/")
@@ -207,11 +209,103 @@ priv fn curl_config_escape(text: str) -> str {
     out
 }
 
-priv fn run_curl(method: str, signed: Signed, body_path: str, out_path: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
-    run_curl_for(method, signed, body_path, out_path, 60)?
+priv fn aws_region_ok(aws_region: str) -> bool {
+    if aws_region.len() == 0 || aws_region.len() > 32 { return false }
+    for i in 0..aws_region.len() {
+        let b = aws_region.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
 }
 
-priv fn run_curl_for(method: str, signed: Signed, body_path: str, out_path: str, max_secs: u64) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+priv fn xml_tag(body: str, tag: str) -> str {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    match (try body.find(open)) {
+        .Ok(start) => {
+            let from = start + open.len()
+            match (try body.find_from(close, from)) {
+                .Ok(end) => {
+                    let value: view str = body[from..end]
+                    value.to_owned().trim()
+                }
+                .Err(_) => ""
+            }
+        }
+        .Err(_) => ""
+    }
+}
+
+priv fn header_region(headers: str) -> str {
+    for line in headers.lines() {
+        let trimmed = line.trim()
+        let lower = std.text.ascii_lower_str(trimmed)
+        if lower.starts_with("x-amz-bucket-region:") {
+            match (try trimmed.find(":")) {
+                .Ok(at) => {
+                    let value: view str = trimmed[at + 1..trimmed.len()]
+                    let aws_region = std.text.ascii_lower_str(value.to_owned().trim())
+                    if aws_region_ok(aws_region) { return aws_region }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    ""
+}
+
+priv fn region_from_s3_endpoint(endpoint: str) -> str {
+    let host = if endpoint.starts_with("https://") || endpoint.starts_with("http://") { http_host(endpoint) } else { endpoint.clone() }
+    let lower = std.text.ascii_lower_str(host)
+    let china = lower.ends_with(".amazonaws.com.cn")
+    let suffix = if china { ".amazonaws.com.cn" } else if lower.ends_with(".amazonaws.com") { ".amazonaws.com" } else { return "" }
+    let trimmed: view str = lower[0..lower.len() - suffix.len()]
+    let name = trimmed.to_owned()
+    if name == "s3" || name.ends_with(".s3") { return if china { "cn-north-1" } else { "us-east-1" } }
+    let marker = ".s3."
+    match (try name.find(marker)) {
+        .Ok(at) => {
+            let region_at = at + marker.len()
+            let rest: view str = name[region_at..name.len()]
+            let aws_region = if rest.starts_with("dualstack.") {
+                let dual: view str = rest[10..rest.len()]
+                dual.to_owned()
+            } else {
+                rest.to_owned()
+            }
+            if aws_region_ok(aws_region) { aws_region } else { "" }
+        }
+        .Err(_) => {
+            if name.starts_with("s3.") {
+                let rest: view str = name[3..name.len()]
+                let aws_region = if rest.starts_with("dualstack.") {
+                    let dual: view str = rest[10..rest.len()]
+                    dual.to_owned()
+                } else {
+                    rest.to_owned()
+                }
+                if aws_region_ok(aws_region) { aws_region } else { "" }
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+pub fn s3_redirect_region(status: u64, headers: str, body: str) -> str {
+    if status != 301 && status != 307 && status != 400 { return "" }
+    if status == 400 && !body.contains("AuthorizationHeaderMalformed") { return "" }
+    let from_header = header_region(headers)
+    if from_header.len() > 0 { return from_header }
+    let from_endpoint = region_from_s3_endpoint(xml_tag(body, "Endpoint"))
+    if from_endpoint.len() > 0 { return from_endpoint }
+    let tagged = std.text.ascii_lower_str(xml_tag(body, "Region"))
+    if aws_region_ok(tagged) { tagged } else { "" }
+}
+
+priv fn run_curl_for(method: str, signed: Signed, body_path: str, out_path: str, max_secs: u64) -> (u64, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let header_path = write_work_file("headers", "")?
     let cfg = ""
     cfg.push("url = \"${curl_config_escape(signed.url)}\"\n")
     cfg.push("request = \"$method\"\n")
@@ -226,6 +320,7 @@ priv fn run_curl_for(method: str, signed: Signed, body_path: str, out_path: str,
         cfg.push("header = \"x-amz-copy-source: ${curl_config_escape(signed.copy_source)}\"\n")
     }
     cfg.push("output = \"${curl_config_escape(out_path)}\"\n")
+    cfg.push("dump-header = \"${curl_config_escape(header_path)}\"\n")
     cfg.push("write-out = \"%{http_code}\"\n")
     cfg.push("silent\n")
     cfg.push("show-error\n")
@@ -239,17 +334,48 @@ priv fn run_curl_for(method: str, signed: Signed, body_path: str, out_path: str,
     std.sys.arg(mut cmd, cfg_path)
     std.sys.timeout(mut cmd, (max_secs + 10) * 1_000_000_000)
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail Fail.of("curl failed to start")
+        std.sys.IoError { .. } => {
+            remove_work_file(header_path)
+            fail Fail.of("curl failed to start")
+        }
     }
     remove_work_file(cfg_path)
-    if out.timed_out { fail Fail.of("S3 request timed out") }
+    if out.timed_out {
+        remove_work_file(header_path)
+        fail Fail.of("S3 request timed out")
+    }
     if !succeeded(out.status) {
+        remove_work_file(header_path)
         let detail = if out.stderr.trim().len() > 0 { out.stderr.trim() } else { out.stdout.trim() }
         fail Fail.of("S3 request failed: $detail")
     }
     let status = std.num.parse_u64(out.stdout.trim()) ?? 0
     let body = std.sys.Fs.read_text(out_path) ?? ""
-    (status, body)
+    let headers = std.sys.Fs.read_text(header_path) ?? ""
+    remove_work_file(header_path)
+    (status, body, headers)
+}
+
+priv fn s3_send_once(target: S3Target, op: S3Op, payload: [u8], body_path: str, out_path: str, max_secs: u64) -> (u64, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let signed = sign_s3(target, op, payload, std.sys.Clock.wall())
+    run_curl_for(op.method, signed, body_path, out_path, max_secs)?
+}
+
+priv fn s3_send(target: S3Target, op: S3Op, payload: [u8], body_path: str, out_path: str, max_secs: u64) -> (u64, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (status, body, headers) = s3_send_once(target, op, payload, body_path, out_path, max_secs)?
+    if target.endpoint.len() > 0 { return (status, body) }
+    let found = s3_redirect_region(status, headers, body)
+    let current = if target.aws_region.len() == 0 { "us-east-1" } else { target.aws_region.clone() }
+    if found.len() == 0 || found == current { return (status, body) }
+    let retry = S3Target {
+        access_key: target.access_key.clone()
+        secret_key: target.secret_key.clone()
+        session_token: target.session_token.clone()
+        aws_region: found
+        endpoint: target.endpoint.clone()
+    }
+    let (retry_status, retry_body, _) = s3_send_once(retry, op, payload, body_path, out_path, max_secs)?
+    (retry_status, retry_body)
 }
 
 priv fn expect_ok(status: u64, move body: str) -> str fails { Fail } {
@@ -381,12 +507,10 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
 
 pub fn s3_list(target: S3Target, path: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
     let (bucket, key) = s3_split(path)
-    let wall = std.sys.Clock.wall()
     if bucket.len() == 0 {
         let empty: [u8] = []
-        let signed = sign_s3(target, S3Op { method: "GET", bucket: "", key: "", query: "" }, empty, wall)
         let out_path = write_work_file("list", "")?
-        let (status, body) = run_curl("GET", signed, "", out_path)?
+        let (status, body) = s3_send(target, S3Op { method: "GET", bucket: "", key: "", query: "" }, empty, "", out_path, 60)?
         remove_work_file(out_path)
         return parse_buckets(expect_ok(status, body)?)?
     }
@@ -403,9 +527,8 @@ pub fn s3_list(target: S3Target, path: str) -> Vec<Entry> needs { std.sys.Env, s
         "delimiter=%2F&list-type=2&prefix=${uri_encode(prefix, false)}"
     }
     let empty: [u8] = []
-    let signed = sign_s3(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query: query.clone() }, empty, wall)
     let out_path = write_work_file("list", "")?
-    let (status, body) = run_curl("GET", signed, "", out_path)?
+    let (status, body) = s3_send(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query: query.clone() }, empty, "", out_path, 60)?
     remove_work_file(out_path)
     parse_list(expect_ok(status, body)?, bucket, prefix)?
 }
@@ -414,8 +537,7 @@ pub fn s3_download(target: S3Target, remote: str, local: str) -> () needs { std.
     let (bucket, key) = s3_split(remote)
     if bucket.len() == 0 || key.len() == 0 { fail Fail.of("choose a file to download") }
     let empty: [u8] = []
-    let signed = sign_s3(target, S3Op { method: "GET", bucket, key, query: "" }, empty, std.sys.Clock.wall())
-    let (status, _) = run_curl_for("GET", signed, "", local, 3600)?
+    let (status, _) = s3_send(target, S3Op { method: "GET", bucket, key, query: "" }, empty, "", local, 3600)?
     if status < 200 || status >= 300 { fail Fail.of("download failed with HTTP $status") }
 }
 
@@ -425,9 +547,8 @@ pub fn s3_upload(target: S3Target, local: str, remote: str) -> () needs { std.sy
     let bytes = std.sys.Fs.read(local) catch {
         std.sys.IoError { .. } => fail Fail.of("could not read $local")
     }
-    let signed = sign_s3(target, S3Op { method: "PUT", bucket, key, query: "" }, bytes, std.sys.Clock.wall())
     let out_path = write_work_file("put", "")?
-    let (status, body) = run_curl_for("PUT", signed, local, out_path, 3600)?
+    let (status, body) = s3_send(target, S3Op { method: "PUT", bucket, key, query: "" }, bytes, local, out_path, 3600)?
     remove_work_file(out_path)
     let _ = expect_ok(status, body)?
 }
@@ -445,9 +566,8 @@ pub fn s3_mkdir(target: S3Target, remote: str) -> () needs { std.sys.Env, std.sy
 
 priv fn s3_delete_object(target: S3Target, bucket: str, key: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
     let empty: [u8] = []
-    let signed = sign_s3(target, S3Op { method: "DELETE", bucket: bucket.clone(), key: key.clone(), query: "" }, empty, std.sys.Clock.wall())
     let out_path = write_work_file("delete", "")?
-    let (status, body) = run_curl("DELETE", signed, "", out_path)?
+    let (status, body) = s3_send(target, S3Op { method: "DELETE", bucket: bucket.clone(), key: key.clone(), query: "" }, empty, "", out_path, 60)?
     remove_work_file(out_path)
     if status != 204 && (status < 200 || status >= 300) {
         let _ = expect_ok(status, body)?
@@ -480,15 +600,14 @@ pub fn s3_copy(target: S3Target, bucket: str, from_key: str, to_key: str) -> () 
         fail Fail.of("choose a file to rename")
     }
     let empty: [u8] = []
-    let signed = sign_s3(target, S3Op {
+    let out_path = write_work_file("copy", "")?
+    let (status, body) = s3_send(target, S3Op {
         method: "PUT"
         bucket: bucket.clone()
         key: to_key.clone()
         query: ""
         copy_source: s3_copy_source(bucket, from_key)
-    }, empty, std.sys.Clock.wall())
-    let out_path = write_work_file("copy", "")?
-    let (status, body) = run_curl("PUT", signed, "", out_path)?
+    }, empty, "", out_path, 60)?
     remove_work_file(out_path)
     let _ = expect_ok(status, body)?
 }
@@ -535,9 +654,8 @@ priv fn s3_list_keys(target: S3Target, bucket: str, prefix: str) -> Vec<str> nee
         "list-type=2&prefix=${uri_encode(prefix, false)}"
     }
     let empty: [u8] = []
-    let signed = sign_s3(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query }, empty, std.sys.Clock.wall())
     let out_path = write_work_file("keys", "")?
-    let (status, body) = run_curl("GET", signed, "", out_path)?
+    let (status, body) = s3_send(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query }, empty, "", out_path, 60)?
     remove_work_file(out_path)
     parse_object_keys(expect_ok(status, body)?)?
 }

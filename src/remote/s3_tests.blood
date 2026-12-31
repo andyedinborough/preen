@@ -36,6 +36,30 @@ test "sign_s3 produces a SigV4 authorization header" {
     assert signed.session_token.len() == 0
 }
 
+test "a bucket name with dots uses the regional S3 host" {
+    let target = S3Target {
+        access_key: "AKIAIOSFODNN7EXAMPLE"
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        aws_region: "us-east-1"
+    }
+    let empty: [u8] = []
+    let wall = std.time.Timestamp { ns: 1_369_353_600_000_000_000 }
+    let signed = sign_s3(target, S3Op { method: "GET", bucket: "andy.edinborough.org", key: "readme.txt", query: "" }, empty, wall)
+    assert signed.host == "s3.us-east-1.amazonaws.com"
+    assert signed.url == "https://s3.us-east-1.amazonaws.com/andy.edinborough.org/readme.txt"
+    let listed = sign_s3(target, S3Op { method: "GET", bucket: "andy.edinborough.org", key: "", query: "list-type=2" }, empty, wall)
+    assert listed.url == "https://s3.us-east-1.amazonaws.com/andy.edinborough.org?list-type=2"
+}
+
+test "a wrong-region redirect reports the bucket region" {
+    let headers = "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: us-east-2\r\n"
+    let body = "<Error><Code>PermanentRedirect</Code><Endpoint>andy.edinborough.org.s3.us-east-2.amazonaws.com</Endpoint><Bucket>andy.edinborough.org</Bucket></Error>"
+    assert s3_redirect_region(301, headers, body) == "us-east-2"
+    assert s3_redirect_region(301, "", body) == "us-east-2"
+    assert s3_redirect_region(200, headers, body) == ""
+    assert s3_redirect_region(301, "", "<Error><Endpoint>andy.edinborough.org.s3.amazonaws.com</Endpoint></Error>") == "us-east-1"
+}
+
 test "copy source encodes the bucket and key" {
     assert s3_copy_source("examplebucket", "logs/app.txt") == "/examplebucket/logs/app.txt"
     assert s3_copy_source("examplebucket", "a b.txt") == "/examplebucket/a%20b.txt"
