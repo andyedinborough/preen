@@ -10,6 +10,13 @@ pub extern service MenuSys {
     fn take_update() -> i32 = "preen_menu_take_update"
     fn list_apps(name: [u8], mut out: [u8]) -> i32 = "preen_menu_list_apps"
     fn choose_app(mut out: [u8]) -> i32 = "preen_menu_choose_app"
+    fn content_frame(mut out: [f32]) -> i32 = "preen_menu_content_frame"
+    fn screen_frame(mut out: [f32]) -> i32 = "preen_menu_screen_frame"
+    fn y_up() -> i32 = "preen_menu_y_up"
+    fn watch(on: i32) -> i32 = "preen_menu_watch"
+    fn dismiss_pending() -> i32 = "preen_menu_dismiss_pending"
+    fn take_dismiss() -> i32 = "preen_menu_take_dismiss"
+    fn dark() -> i32 = "preen_menu_dark"
 }
 
 /// An application that can open a file.
@@ -72,5 +79,36 @@ pub fn menu_take_update() -> bool needs { MenuSys } {
 }
 
 pub fn menu_action_pending() -> bool needs { MenuSys } {
-    menu_import_pending() || menu_about_pending() || menu_update_pending()
+    menu_import_pending() || menu_about_pending() || menu_update_pending() || MenuSys.dismiss_pending() != 0
+}
+
+/// Main-window content rectangle in host screen points, or none when the host cannot report it.
+pub fn menu_content_frame() -> Option<(f32, f32, f32, f32)> needs { MenuSys } {
+    let buf = Vec.filled<f32>(4, 0.0)
+    if MenuSys.content_frame(mut buf) == 0 { return .None }
+    .Some((buf[0], buf[1], buf[2], buf[3]))
+}
+
+/// Visible screen rectangle in host screen points, or none when the host cannot report it.
+pub fn menu_screen_frame() -> Option<(f32, f32, f32, f32)> needs { MenuSys } {
+    let buf = Vec.filled<f32>(4, 0.0)
+    if MenuSys.screen_frame(mut buf) == 0 { return .None }
+    .Some((buf[0], buf[1], buf[2], buf[3]))
+}
+
+pub fn menu_y_up() -> bool needs { MenuSys } {
+    MenuSys.y_up() != 0
+}
+
+pub fn menu_watch(on: bool) needs { MenuSys } {
+    let _ = MenuSys.watch(if on { 1 } else { 0 })
+}
+
+pub fn menu_take_dismiss() -> bool needs { MenuSys } {
+    MenuSys.take_dismiss() != 0
+}
+
+/// True when the system appearance is dark. Unknown appearance stays light.
+pub fn menu_dark() -> bool needs { MenuSys } {
+    MenuSys.dark() != 0
 }

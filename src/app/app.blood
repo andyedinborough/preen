@@ -91,7 +91,10 @@ pub enum Msg {
     CollapseSelected
     SelectUp
     SelectDown
+    ExtendUp
+    ExtendDown
     OpenSelected
+    TypeAhead(str)
     SortHistory(str)
     OpenAbout
     CloseAbout
@@ -141,6 +144,10 @@ pub struct App {
     pub nav_forward: Vec<str> = []
     pub selected: str = ""
     pub picked: Vec<str> = []
+    pub lead: str = ""
+    pub type_prefix: str = ""
+    pub type_prefix_ns: u64 = 0
+    pub focus_list: bool = false
     pub history_selected: str = ""
     pub history_sort: str = "name"
     pub history_sort_desc: bool = false
@@ -385,7 +392,8 @@ priv fn history_index(rows: Vec<Connection>, id: str) -> Option<u64> {
 priv fn move_selection(mut app: App, down: bool) {
     if app.screen is .Browse {
         let rows = visible_rows(app)
-        if list_neighbor(rows.len(), row_index(rows, app.selected), down) is .Some(i) {
+        let from = if app.lead.len() > 0 { app.lead.clone() } else { app.selected.clone() }
+        if list_neighbor(rows.len(), row_index(rows, from), down) is .Some(i) {
             select_only(mut app, rows[i].entry.path.clone())
         }
         return
@@ -663,11 +671,54 @@ priv fn selected_entries(app: App) -> Vec<Entry> {
 priv fn clear_picks(mut app: App) {
     app.selected = ""
     app.picked = []
+    app.lead = ""
 }
 
 priv fn select_only(mut app: App, path: str) {
     app.selected = path.clone()
     app.picked = pick_only(path)
+    app.lead = path.clone()
+}
+
+priv fn extend_selection(mut app: App, down: bool) {
+    if !(app.screen is .Browse) { return }
+    let rows = visible_rows(app)
+    if rows.len() == 0 { return }
+    let from = if app.lead.len() > 0 { app.lead.clone() } else { app.selected.clone() }
+    let next = range_lead(rows, from, down)
+    if next.len() == 0 { return }
+    if app.selected.len() == 0 { app.selected = next.clone() }
+    app.lead = next
+    app.picked = range_pick(rows, app.selected, app.lead)
+}
+
+priv fn clear_type_ahead(mut app: App) {
+    app.type_prefix = ""
+    app.type_prefix_ns = 0
+}
+
+priv fn files_pane_id() -> ui.Id {
+    ui.Id.root().child("shell").child("root").child("body").child("files-pane")
+}
+
+priv fn typed_text(text: str, mods: ui.Mods) -> bool {
+    text.len() > 0 && !mods.cmd && !mods.ctrl
+}
+
+priv fn apply_type_ahead(mut app: App, text: str) needs { std.sys.Clock } {
+    if !(app.screen is .Browse) || app.menu.open || app.rename_open || app.delete_open || app.info_open || app.mkdir_open || app.connect_open || app.login_open || app.about_open || app.update_open {
+        return
+    }
+    let now = std.sys.Clock.now()
+    if app.type_prefix.len() == 0 || now < app.type_prefix_ns || now - app.type_prefix_ns > 1_000_000_000 {
+        app.type_prefix = text.clone()
+    } else {
+        app.type_prefix.push(text)
+    }
+    app.type_prefix_ns = now
+    let rows = visible_rows(app)
+    let .Some(path) = type_ahead_match(rows, app.selected, app.type_prefix) else { return }
+    select_only(mut app, path)
 }
 
 priv fn entry_at(app: App, path: str) -> Option<Entry> {
@@ -756,12 +807,12 @@ priv fn close_menu(mut app: App) {
     app.menu_apps = []
 }
 
-priv fn open_with_submenu(mut app: App) needs { MenuSys } {
-    if app.menu_sub == "openwith" { return }
+priv fn open_app_submenu(mut app: App, kind: str) needs { MenuSys } {
+    if !app_menu_parent(kind) || app.menu_sub == kind { return }
     let .Some(entry) = entry_at(app, app.menu_path) else { return }
     if entry.dir { return }
     app.menu_apps = list_open_apps(entry.name)
-    app.menu_sub = "openwith"
+    app.menu_sub = kind.clone()
 }
 
 priv fn close_overlays(mut app: App) {
@@ -1246,6 +1297,8 @@ priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.E
         app.cwd = result.home.clone()
         app.session = .Some(session)
         app.screen = .Browse
+        app.focus_list = true
+        clear_type_ahead(mut app)
         app.connect_open = false
         app.editing_id = ""
         app.protocol_open = false
@@ -1310,29 +1363,34 @@ priv fn finish_remote(mut app: App, move result: RemoteResult) needs { std.sys.E
         }
         return
     }
-    if op == "openwith" {
+    if op == "openwith" || op == "editwith" {
         let chosen = app.open_app.clone()
         app.open_app = ""
-        if chosen.len() > 0 {
+        let opened = if chosen.len() > 0 {
             open_local_file_in(local, chosen) catch {
                 e => {
                     App.fail(mut app, e.message)
                     return
                 }
             }
-            App.ok(mut app, "Opened $name")
-            return
-        }
-        let opened = open_local_file_with(local) catch {
-            e => {
-                App.fail(mut app, e.message)
-                return
+            true
+        } else {
+            open_local_file_with(local) catch {
+                e => {
+                    App.fail(mut app, e.message)
+                    return
+                }
             }
         }
-        if opened {
-            App.ok(mut app, "Opened $name")
+        if !opened {
+            App.ok(mut app, if op == "editwith" { "Edit cancelled" } else { "Open cancelled" })
+            return
+        }
+        if op == "editwith" {
+            remember_edit(mut app, local, Entry { name: name.clone(), path, dir: false })
+            App.ok(mut app, "Editing $name. Save in the editor to upload.")
         } else {
-            App.ok(mut app, "Open cancelled")
+            App.ok(mut app, "Opened $name")
         }
         return
     }
@@ -1381,6 +1439,10 @@ priv fn pump_queue(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, st
     let wait = if watching && !busy { 100 } else { 250 }
     ui.Cmds.after(mut cmds, std.time.millis(wait), .Pump)
     app.pump_armed = true
+    if app.focus_list && app.screen is .Browse {
+        ui.Cmds.focus(mut cmds, files_pane_id())
+        app.focus_list = false
+    }
 }
 
 priv fn poll_app_menu(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.desktop.Host, MenuSys } {
@@ -1388,6 +1450,7 @@ priv fn poll_app_menu(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     if menu_take_import() { import_cyberduck_hosts(mut app) }
     if menu_take_about() { app.about_open = true }
     if menu_take_update() { start_update_check(mut app, true) }
+    if menu_take_dismiss() { close_menu(mut app) }
 }
 
 priv fn update_result_path(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
@@ -2104,6 +2167,7 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
                 if app.status == "Failed" { app.status = "Ready" }
             } else {
                 app.screen = if app.session is .Some(_) { .Browse } else { .Home }
+                if app.screen is .Browse { app.focus_list = true }
                 app.error = ""
                 app.profile_open = false
             }
@@ -2214,7 +2278,10 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             app.forget_id = ""
         }
         .Open(path) => go_remote(mut app, path),
+        .TypeAhead(text) => apply_type_ahead(mut app, text),
         .Select(path) => {
+            clear_type_ahead(mut app)
+            app.focus_list = true
             if app.picked.len() == 1 && app.selected == path {
                 let .Some(entry) = selected_entry(app.clone()) else {
                     select_only(mut app, path)
@@ -2229,21 +2296,41 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             }
         }
         .SelectToggle(path) => {
+            clear_type_ahead(mut app)
+            app.focus_list = true
             app.picked = toggle_pick(app.picked.clone(), path)
             app.selected = pick_anchor(app.picked.clone(), path)
+            app.lead = if path_picked(app.picked, path) { path.clone() } else { app.selected.clone() }
         }
         .SelectRange(path) => {
+            clear_type_ahead(mut app)
+            app.focus_list = true
             app.picked = range_pick(visible_rows(app), app.selected.clone(), path)
-            if app.selected.len() == 0 { app.selected = path }
+            if app.selected.len() == 0 { app.selected = path.clone() }
+            app.lead = path
         }
         .ToggleExpand(path) => toggle_expand(mut app, path),
         .ExpandSelected => expand_selected(mut app),
         .CollapseSelected => collapse_selected(mut app),
         .SelectUp => {
+            clear_type_ahead(mut app)
+            app.focus_list = true
             if !opening_connection(app) { move_selection(mut app, false) }
         }
         .SelectDown => {
+            clear_type_ahead(mut app)
+            app.focus_list = true
             if !opening_connection(app) { move_selection(mut app, true) }
+        }
+        .ExtendUp => {
+            clear_type_ahead(mut app)
+            app.focus_list = true
+            if !opening_connection(app) { extend_selection(mut app, false) }
+        }
+        .ExtendDown => {
+            clear_type_ahead(mut app)
+            app.focus_list = true
+            if !opening_connection(app) { extend_selection(mut app, true) }
         }
         .OpenSelected => open_selected(mut app),
         .ToggleHidden => {
@@ -2333,32 +2420,38 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         .MenuHover(index) => {
             if !app.menu.open || app.menu_kind.len() > 0 || app.menu_connection.len() > 0 { return }
             let entries = browser_menu_entries(entry_at(app, app.menu_path))
-            if browser_menu_id(entries, index) == "openwith" {
-                open_with_submenu(mut app)
+            let hover = browser_menu_id(entries, index)
+            if app_menu_parent(hover) {
+                open_app_submenu(mut app, hover)
             } else if app.menu_sub.len() > 0 {
                 app.menu_sub = ""
             }
         }
         .MenuSubPick(index) => {
-            let entries = open_with_menu_entries(app.menu_apps.clone())
+            let kind = app.menu_sub.clone()
+            let entries = app_menu_entries(app.menu_apps.clone(), kind)
             let action = browser_menu_id(entries, index)
             let .Some(entry) = entry_at(app, app.menu_path) else {
                 close_menu(mut app)
                 App.fail(mut app, "select a file or folder")
                 return
             }
-            if action == "openwith-other" {
+            if !app_menu_parent(kind) {
+                close_menu(mut app)
+                return
+            }
+            if action == "$kind-other" {
                 app.open_app = ""
                 close_menu(mut app)
-                start_fetch(mut app, entry, "openwith")
-            } else if open_with_app_index(action) is .Some(app_index) {
+                start_fetch(mut app, entry, kind)
+            } else if app_menu_index(action, kind) is .Some(app_index) {
                 if app_index >= app.menu_apps.len() {
                     close_menu(mut app)
                     return
                 }
                 app.open_app = app.menu_apps[app_index].path.clone()
                 close_menu(mut app)
-                start_fetch(mut app, entry, "openwith")
+                start_fetch(mut app, entry, kind)
             }
         }
         .MenuPick(index) => {
@@ -2390,8 +2483,8 @@ pub fn App.update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
             } else {
                 let entries = browser_menu_entries(entry_at(app, app.menu_path))
                 let action = browser_menu_id(entries, index)
-                if action == "openwith" {
-                    open_with_submenu(mut app)
+                if app_menu_parent(action) {
+                    open_app_submenu(mut app, action)
                 } else {
                     apply_menu_action(mut app, action)
                 }
@@ -2458,7 +2551,19 @@ priv fn highlight_fill_states(bg: ui.Color) -> (Option<ui.Color>, Option<ui.Colo
     (.Some(ui.Color.over_srgb(bg, pole, 0.07)), .Some(ui.Color.over_srgb(bg, pole, 0.14)))
 }
 
-priv fn kit_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) needs { DragSys } {
+priv fn palette_for(dark: bool) -> ui.Theme {
+    if dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+priv fn palette() -> ui.Theme needs { MenuSys } {
+    palette_for(menu_dark())
+}
+
+priv fn kit_theme() -> ui.tokens.Theme needs { MenuSys } {
+    if menu_dark() { .Dark } else { .Light }
+}
+
+priv fn kit_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) needs { DragSys, MenuSys } {
     if kind is .Primary {
         let bg = highlight()
         let fg = highlight_ink(bg)
@@ -2492,15 +2597,15 @@ priv fn kit_btn(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKi
         v.button_box(key, label, .Hug, .Fixed { pt: 26.0 }, st, move msg)
         return
     }
-    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled }, .Light, move msg)
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled }, kit_theme(), move msg)
 }
 
-priv fn kit_icon_btn(mut v: ui.View<Msg>, key: str, label: str, symbol: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) needs { DragSys } {
+priv fn kit_icon_btn(mut v: ui.View<Msg>, key: str, label: str, symbol: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: Msg) needs { DragSys, MenuSys } {
     if !(kind is .Primary) && !disabled {
-        ui.kit.icon_button(mut v, key, label, symbol, .Sm, kind, .Light, move msg)
+        ui.kit.icon_button(mut v, key, label, symbol, .Sm, kind, kit_theme(), move msg)
         return
     }
-    let t = ui.Theme.light()
+    let t = palette()
     let primary = kind is .Primary
     let bg = if primary { highlight() } else { t.surface }
     let fg = if primary { highlight_ink(bg) } else { t.text }
@@ -2552,9 +2657,9 @@ priv fn kit_icon_btn(mut v: ui.View<Msg>, key: str, label: str, symbol: str, kin
     }
 }
 
-priv fn highlight_tabs(mut v: ui.View<Msg>, key: str, labels: [str], active: u64, pick: |u64| -> Msg) needs { DragSys } {
+priv fn highlight_tabs(mut v: ui.View<Msg>, key: str, labels: [str], active: u64, pick: |u64| -> Msg) needs { DragSys, MenuSys } {
     if labels.len() == 0 { return }
-    let t = ui.Theme.light()
+    let t = palette()
     let indicator = highlight()
     let border = t.subtle.with_alpha(0.25)
     v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -2587,8 +2692,8 @@ priv fn highlight_tabs(mut v: ui.View<Msg>, key: str, labels: [str], active: u64
     }
 }
 
-priv fn highlight_progress(mut v: ui.View<Msg>, key: str, value: f32, width: f32) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn highlight_progress(mut v: ui.View<Msg>, key: str, value: f32, width: f32) needs { DragSys, MenuSys } {
+    let t = palette()
     let clamped = if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
     let fill_w = width * clamped
     let track = t.subtle.with_alpha(0.30)
@@ -2607,10 +2712,10 @@ priv fn highlight_progress(mut v: ui.View<Msg>, key: str, value: f32, width: f32
     }
 }
 
-priv fn light_field(mut v: ui.View<Msg>, width: ui.Sizing) -> ui.FieldSpec {
-    let t = ui.Theme.light()
+priv fn light_field(mut v: ui.View<Msg>, width: ui.Sizing) -> ui.FieldSpec needs { MenuSys } {
+    let t = palette()
     let style = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0xffffff, 1.0))
+        bg: .Some(t.bg)
         color: .Some(t.text)
         border_w: 1.0
         border: .Some(t.border)
@@ -2620,16 +2725,16 @@ priv fn light_field(mut v: ui.View<Msg>, width: ui.Sizing) -> ui.FieldSpec {
     ui.FieldSpec { w: width, style }
 }
 
-priv fn labeled(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) {
-    let t = ui.Theme.light()
+priv fn labeled(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) needs { MenuSys } {
+    let t = palette()
     v.row("$key-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         v.text_box("$key-label", label, .Fixed { pt: 92.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
         v.field(key, label, value, light_field(mut v, .Fill), send)
     }
 }
 
-priv fn draw_toolbar(app: App, mut v: ui.View<Msg>) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn draw_toolbar(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
+    let t = palette()
     let bar = v.style(ui.Style {
         bg: .Some(t.surface)
         border_w: 1.0
@@ -2680,8 +2785,8 @@ priv fn draw_toolbar(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     }
 }
 
-priv fn history_more(mut v: ui.View<Msg>, id: str, selected: bool, enabled: bool) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn history_more(mut v: ui.View<Msg>, id: str, selected: bool, enabled: bool) needs { DragSys, MenuSys } {
+    let t = palette()
     let color = if selected { highlight_ink(highlight()) } else { t.text }
     let history_id = id.clone()
     v.icon("more", "ellipsis", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { kind: .Symbol, weight: 1u8, tint: .Color { color } })
@@ -2696,15 +2801,15 @@ priv fn history_more(mut v: ui.View<Msg>, id: str, selected: bool, enabled: bool
     })
 }
 
-priv fn path_nav(mut v: ui.View<Msg>, key: str, symbol: str, disabled: bool, move msg: Msg) {
-    let t = ui.Theme.light()
+priv fn path_nav(mut v: ui.View<Msg>, key: str, symbol: str, disabled: bool, move msg: Msg) needs { MenuSys } {
+    let t = palette()
     let color = if disabled { t.border } else { t.text }
     v.icon(key, symbol, ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { kind: .Symbol, weight: 1u8, tint: .Color { color } })
     if !disabled { v.on_click(move msg) }
 }
 
-priv fn draw_pathbar(app: App, mut v: ui.View<Msg>) {
-    let t = ui.Theme.light()
+priv fn draw_pathbar(app: App, mut v: ui.View<Msg>) needs { MenuSys } {
+    let t = palette()
     let bar = v.style(ui.Style {
         bg: .Some(t.bg)
         pad: ui.Insets.xy(10.0, 6.0)
@@ -2751,8 +2856,8 @@ priv fn draw_pathbar(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_status(app: App, mut v: ui.View<Msg>) {
-    let t = ui.Theme.light()
+priv fn draw_status(app: App, mut v: ui.View<Msg>) needs { MenuSys } {
+    let t = palette()
     let bar = v.style(ui.Style {
         bg: .Some(t.surface)
         pad: ui.Insets.xy(10.0, 6.0)
@@ -2790,7 +2895,8 @@ priv fn draw_status(app: App, mut v: ui.View<Msg>) {
 pub fn App.draw(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
     drag_install()
     menu_install()
-    let t = ui.Theme.light()
+    menu_watch(app.menu.open)
+    let t = palette()
     let root = v.style(ui.Style { bg: .Some(t.bg) })
     v.stack("shell", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.col("root", ui.Box { h: .Fill }) { mut v =>
@@ -2815,6 +2921,8 @@ pub fn App.draw(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
                 v.key(ui.KeyIn.Space, ui.Mods {}, .Preview)
                 v.key(ui.KeyIn.Right, ui.Mods {}, .ExpandSelected)
                 v.key(ui.KeyIn.Left, ui.Mods {}, .CollapseSelected)
+                v.key(ui.KeyIn.Up, ui.Mods { shift: true }, .ExtendUp)
+                v.key(ui.KeyIn.Down, ui.Mods { shift: true }, .ExtendDown)
                 v.key(ui.KeyIn.Down, ui.Mods { cmd: true }, .OpenSelected)
                 v.key(ui.KeyIn.Backspace, ui.Mods { cmd: true }, .Delete)
                 v.key(ui.KeyIn.Delete, ui.Mods { cmd: true }, .Delete)
@@ -2845,8 +2953,8 @@ priv fn attach_file_context(mut v: ui.View<Msg>, path: str) {
     })
 }
 
-priv fn menu_panel_style(mut v: ui.View<Msg>) -> ui.StyleId {
-    let t = ui.Theme.light()
+priv fn menu_panel_style(mut v: ui.View<Msg>) -> ui.StyleId needs { MenuSys } {
+    let t = palette()
     v.style(ui.Style {
         overlay: true
         blocks_input: true
@@ -2861,12 +2969,21 @@ priv fn menu_panel_style(mut v: ui.View<Msg>) -> ui.StyleId {
     })
 }
 
-priv fn draw_menu_rows(entries: Vec<ui.kit.MenuEntry>, submenu: bool, sub_open: bool, mut v: ui.View<Msg>) {
-    let t = ui.Theme.light()
+priv fn menu_hover_pass(hover_id: str, menu_sub: str) -> bool {
+    if app_menu_parent(hover_id) {
+        menu_sub == hover_id
+    } else {
+        menu_sub.len() == 0
+    }
+}
+
+priv fn draw_menu_rows(entries: Vec<ui.kit.MenuEntry>, menu_sub: str, mut v: ui.View<Msg>) needs { MenuSys } {
+    let t = palette()
+    let open_sub = menu_sub.clone()
     for i in 0..entries.len() {
         match entries[i].clone() {
             ui.kit.MenuEntry.Separator => {
-                ui.kit.divider_h(mut v, "menu-sep-$i", .Light)
+                ui.kit.divider_h(mut v, "menu-sep-$i", kit_theme())
             }
             ui.kit.MenuEntry.SectionHeader { label } => {
                 v.text("menu-head-$i", label, v.style(ui.Style { color: .Some(t.muted), pad: ui.Insets.xy(8.0, 4.0) }))
@@ -2883,52 +3000,76 @@ priv fn draw_menu_rows(entries: Vec<ui.kit.MenuEntry>, submenu: bool, sub_open: 
                 if disabled {
                     v.text("menu-item-$i", label, item_st)
                 } else if shortcut.len() > 0 {
-                    let pick = if submenu { Msg.MenuSubPick(i.to_u32()) } else { Msg.MenuPick(i.to_u32()) }
                     v.row("menu-item-$i", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: item_st }) { mut v =>
                         v.text("menu-label-$i", label, v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(13.0, 0) }))
                         v.spacer("menu-gap-$i", .Fill, .Fixed { pt: 0.0 })
                         v.text("menu-mark-$i", shortcut, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, 0) }))
                     }
-                    v.on_click(pick)
-                    if !submenu {
-                        let hover_id = id.clone()
-                        let already = sub_open
-                        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
-                            if ev.kind is .Move {
-                                if hover_id == "openwith" && already { .Pass } else { .Send(.MenuHover(i.to_u32())) }
-                            } else {
-                                .Pass
-                            }
-                        })
-                    }
+                    v.on_click(.MenuPick(i.to_u32()))
+                    let hover_id = id.clone()
+                    let sub_view: view str = open_sub
+                    v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
+                        if ev.kind is .Move {
+                            if menu_hover_pass(hover_id, sub_view) { .Pass } else { .Send(.MenuHover(i.to_u32())) }
+                        } else {
+                            .Pass
+                        }
+                    })
                 } else {
-                    let pick = if submenu { Msg.MenuSubPick(i.to_u32()) } else { Msg.MenuPick(i.to_u32()) }
-                    v.button_box("menu-item-$i", label, .Fill, .Fixed { pt: 28.0 }, item_st, pick)
-                    if !submenu {
-                        let hover_id = id.clone()
-                        let already = sub_open
-                        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
-                            if ev.kind is .Move {
-                                if hover_id != "openwith" && !already { .Pass } else { .Send(.MenuHover(i.to_u32())) }
-                            } else {
-                                .Pass
-                            }
-                        })
-                    }
+                    v.button_box("menu-item-$i", label, .Fill, .Fixed { pt: 28.0 }, item_st, .MenuPick(i.to_u32()))
+                    let hover_id = id.clone()
+                    let sub_view: view str = open_sub
+                    v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Move), |move ev| {
+                        if ev.kind is .Move {
+                            if menu_hover_pass(hover_id, sub_view) { .Pass } else { .Send(.MenuHover(i.to_u32())) }
+                        } else {
+                            .Pass
+                        }
+                    })
                 }
             }
         }
     }
 }
 
-priv fn draw_menu_panel(key: str, left: f32, top: f32, width: f32, entries: Vec<ui.kit.MenuEntry>, submenu: bool, sub_open: bool, mut v: ui.View<Msg>) {
+priv fn draw_app_menu_rows(entries: Vec<ui.kit.MenuEntry>, apps: Vec<OpenApp>, kind: str, mut v: ui.View<Msg>) needs { MenuSys } {
+    let t = palette()
+    for i in 0..entries.len() {
+        match entries[i].clone() {
+            ui.kit.MenuEntry.Separator | ui.kit.MenuEntry.SectionHeader { label: _ } => {}
+            ui.kit.MenuEntry.Action { id, label, shortcut: _, disabled: _, destructive: _ } => {
+                let path = app_menu_path(apps, id, kind)
+                let item_st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, 0)
+                    pad: ui.Insets.xy(8.0, 5.0)
+                    radius: 4.0
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(if menu_dark() { ui.Color.from_rgb(0xffffff, 0.08) } else { ui.Color.from_rgb(0x000000, 0.07) })
+                    pressed_bg: .Some(if menu_dark() { ui.Color.from_rgb(0xffffff, 0.14) } else { ui.Color.from_rgb(0x000000, 0.14) })
+                    color: .Some(t.text)
+                })
+                v.row("menu-item-$i", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, style: item_st }) { mut v =>
+                    if path.len() > 0 {
+                        v.icon("menu-icon-$i", path, file_icon_size(), ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native {} })
+                    } else {
+                        v.spacer("menu-icon-$i", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 })
+                    }
+                    v.text("menu-label-$i", label, v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, 0) }))
+                }
+                v.on_click(.MenuSubPick(i.to_u32()))
+            }
+        }
+    }
+}
+
+priv fn draw_menu_panel(key: str, left: f32, top: f32, width: f32, entries: Vec<ui.kit.MenuEntry>, menu_sub: str, mut v: ui.View<Msg>) needs { MenuSys } {
     v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.spacer("$key-top", .Fixed { pt: 0.0 }, .Fixed { pt: top })
         v.row("$key-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
             v.spacer("$key-left", .Fixed { pt: left }, .Fixed { pt: 0.0 })
             let panel_st = menu_panel_style(mut v)
             v.col("$key-panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
-                draw_menu_rows(entries, submenu, sub_open, mut v)
+                draw_menu_rows(entries, menu_sub, mut v)
             }
             v.spacer("$key-right", .Fill, .Fixed { pt: 0.0 })
         }
@@ -2936,11 +3077,92 @@ priv fn draw_menu_panel(key: str, left: f32, top: f32, width: f32, entries: Vec<
     }
 }
 
-priv fn draw_menu(app: App, entries: Vec<ui.kit.MenuEntry>, mut v: ui.View<Msg>) {
-    if !app.menu.open || entries.len() == 0 { return }
-    let width: f32 = if app.menu_kind == "path" { 280.0 } else { 200.0 }
+priv fn draw_app_menu_panel(key: str, left: f32, top: f32, width: f32, entries: Vec<ui.kit.MenuEntry>, apps: Vec<OpenApp>, kind: str, mut v: ui.View<Msg>) needs { MenuSys } {
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("$key-top", .Fixed { pt: 0.0 }, .Fixed { pt: top })
+        v.row("$key-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.spacer("$key-left", .Fixed { pt: left }, .Fixed { pt: 0.0 })
+            let panel_st = menu_panel_style(mut v)
+            v.col("$key-panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 2.0 }) { mut v =>
+                draw_app_menu_rows(entries, apps, kind, mut v)
+            }
+            v.spacer("$key-right", .Fill, .Fixed { pt: 0.0 })
+        }
+        v.spacer("$key-bottom", .Fill, .Fixed { pt: 0.0 })
+    }
+}
+
+priv const MENU_SHADOW_PAD: f32 = 20.0
+
+priv fn menu_width(app: App) -> f32 {
+    if app.menu_kind == "path" { 280.0 } else { 200.0 }
+}
+
+priv fn menu_entries(app: App) -> Vec<ui.kit.MenuEntry> {
+    if app.menu_kind == "path" {
+        path_menu_entries(app.cwd)
+    } else if app.menu_kind == "header" {
+        header_menu_entries(app.show_hidden)
+    } else if app.menu_connection.len() > 0 {
+        connection_menu_entries()
+    } else {
+        browser_menu_entries(entry_at(app, app.menu_path))
+    }
+}
+
+/// Floating menu window in host coordinates, plus panel offsets inside that window.
+priv fn menu_float(app: App, entries: Vec<ui.kit.MenuEntry>) -> Option<(f32, f32, f32, f32, f32, f32, f32, f32, bool)> needs { MenuSys } {
+    if !app.menu.open || entries.len() == 0 { return .None }
+    let .Some(content) = menu_content_frame() else { return .None }
+    let .Some(screen_box) = menu_screen_frame() else { return .None }
+    let (cx, cy, _cw, ch) = content
+    let (sx, sy, sw, sh) = screen_box
+    let y_up = menu_y_up()
+    let screen = menu_screen_local(cx, cy, ch, sx, sy, sw, sh, y_up)
+    let width = menu_width(app)
     let height = menu_height(entries)
-    let (left, top) = menu_origin(app.menu_x, app.menu_y, width, height, app.view_w, app.view_h, app.menu_align_end)
+    let (left, top) = menu_origin(app.menu_x, app.menu_y, width, height, screen, app.menu_align_end)
+    let has_sub = app_menu_parent(app.menu_sub)
+    let sub_w: f32 = 240.0
+    let (sub_x, sub_y) = if has_sub {
+        let sub = app_menu_entries(app.menu_apps, app.menu_sub)
+        let row_y = menu_row_top(entries, menu_entry_index(entries, app.menu_sub))
+        submenu_origin(left, top, width, row_y, sub_w, menu_height(sub), screen)
+    } else {
+        (left, top)
+    }
+    let min_x = if has_sub && sub_x < left { sub_x } else { left }
+    let min_y = if has_sub && sub_y < top { sub_y } else { top }
+    let max_x = if has_sub && sub_x + sub_w > left + width { sub_x + sub_w } else { left + width }
+    let sub_h = if has_sub { menu_height(app_menu_entries(app.menu_apps, app.menu_sub)) } else { 0.0 }
+    let max_y = if has_sub && sub_y + sub_h > top + height { sub_y + sub_h } else { top + height }
+    let win_left = min_x - MENU_SHADOW_PAD
+    let win_top = min_y - MENU_SHADOW_PAD
+    let win_w = max_x - min_x + MENU_SHADOW_PAD * 2.0
+    let win_h = max_y - min_y + MENU_SHADOW_PAD * 2.0
+    let (origin_x, origin_y) = menu_host_origin(cx, cy, ch, win_left, win_top, win_h, y_up)
+    .Some((origin_x, origin_y, win_w, win_h, left - win_left, top - win_top, sub_x - win_left, sub_y - win_top, has_sub))
+}
+
+/// Host origin and size of the open menu window, when the menu can leave the main window.
+pub fn App.menu_window(app: App) -> Option<(f32, f32, f32, f32)> needs { MenuSys } {
+    let .Some(place) = menu_float(app, menu_entries(app)) else { return .None }
+    let (x, y, w, h, _left, _top, _sub_x, _sub_y, _has_sub) = place
+    .Some((x, y, w, h))
+}
+
+priv fn draw_menu_panels(app: App, entries: Vec<ui.kit.MenuEntry>, left: f32, top: f32, sub_x: f32, sub_y: f32, mut v: ui.View<Msg>) needs { MenuSys } {
+    let width = menu_width(app)
+    draw_menu_panel("menu-frame", left, top, width, entries, app.menu_sub, mut v)
+    if app_menu_parent(app.menu_sub) {
+        let sub = app_menu_entries(app.menu_apps, app.menu_sub)
+        draw_app_menu_panel("${app.menu_sub}-frame", sub_x, sub_y, 240.0, sub, app.menu_apps, app.menu_sub, mut v)
+    }
+}
+
+priv fn draw_menu(app: App, entries: Vec<ui.kit.MenuEntry>, mut v: ui.View<Msg>) needs { MenuSys } {
+    if !app.menu.open || entries.len() == 0 { return }
+    let floating = menu_float(app, entries) is .Some(_)
     let stack_st = v.style(ui.Style {
         overlay: true
         blocks_input: true
@@ -2952,39 +3174,51 @@ priv fn draw_menu(app: App, entries: Vec<ui.kit.MenuEntry>, mut v: ui.View<Msg>)
         v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
         v.on_click(.CloseMenu)
         v.decorative()
-        draw_menu_panel("menu-frame", left, top, width, entries.clone(), false, app.menu_sub == "openwith", mut v)
-        if app.menu_sub == "openwith" {
-            let sub = open_with_menu_entries(app.menu_apps.clone())
-            let sub_w: f32 = 220.0
-            let sub_h = menu_height(sub)
-            let row_y = menu_row_top(entries, 1)
-            let (sub_x, sub_y) = submenu_origin(left, top, width, row_y, sub_w, sub_h, app.view_w, app.view_h)
-            draw_menu_panel("openwith-frame", sub_x, sub_y, sub_w, sub, true, true, mut v)
+        if !floating {
+            let width = menu_width(app)
+            let height = menu_height(entries)
+            let screen = window_menu_screen(app.view_w, app.view_h)
+            let (left, top) = menu_origin(app.menu_x, app.menu_y, width, height, screen, app.menu_align_end)
+            let (sub_x, sub_y) = if app_menu_parent(app.menu_sub) {
+                let sub = app_menu_entries(app.menu_apps, app.menu_sub)
+                let row_y = menu_row_top(entries, menu_entry_index(entries, app.menu_sub))
+                submenu_origin(left, top, width, row_y, 240.0, menu_height(sub), screen)
+            } else {
+                (left, top)
+            }
+            draw_menu_panels(app, entries, left, top, sub_x, sub_y, mut v)
         }
     }
 }
 
-priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
-    draw_connect_dialog(app, mut v)
-    let entries = if app.menu_kind == "path" {
-        path_menu_entries(app.cwd)
-    } else if app.menu_kind == "header" {
-        header_menu_entries(app.show_hidden)
-    } else if app.menu_connection.len() > 0 {
-        connection_menu_entries()
-    } else {
-        browser_menu_entries(entry_at(app, app.menu_path))
+/// Draws the open menu in its own window so the panels can extend past the main window.
+pub fn App.draw_menu_window(app: App, mut v: ui.View<Msg>) needs { MenuSys } {
+    let entries = menu_entries(app)
+    let .Some(place) = menu_float(app, entries) else { return }
+    let (_x, _y, _w, _h, left, top, sub_x, sub_y, _has_sub) = place
+    let root = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack("menu-window", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("menu-pad", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(.CloseMenu)
+        v.decorative()
+        draw_menu_panels(app, entries, left, top, sub_x, sub_y, mut v)
     }
-    draw_menu(app, entries, mut v)
-    ui.kit.dialog(mut v, "rename-dialog", app.rename_open, "Rename", .Light, .CancelRename) { mut v =>
+}
+
+priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
+    draw_connect_dialog(app, mut v)
+    draw_menu(app, menu_entries(app), mut v)
+    ui.kit.dialog(mut v, "rename-dialog", app.rename_open, "Rename", kit_theme(), .CancelRename) { mut v =>
         labeled(mut v, "rename-name", "Name", app.rename_name.clone(), |move s| Msg.RenameName(s))
         v.row("rename-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             kit_btn(mut v, "rename-cancel", "Cancel", .Secondary, false, .CancelRename)
             kit_btn(mut v, "rename-ok", "Rename", .Primary, false, .ConfirmRename)
         }
     }
-    ui.kit.dialog(mut v, "delete-dialog", app.delete_open, "Delete", .Light, .CancelDelete) { mut v =>
-        let t = ui.Theme.light()
+    ui.kit.dialog(mut v, "delete-dialog", app.delete_open, "Delete", kit_theme(), .CancelDelete) { mut v =>
+        let t = palette()
         let items = selected_entries(app)
         let name = if items.len() == 1 { items[0].name.clone() } else { "" }
         v.text("delete-copy", delete_prompt(items.len(), name), v.style(ui.Style { color: .Some(t.text) }))
@@ -2993,8 +3227,8 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             kit_btn(mut v, "delete-ok", "Delete", .Primary, false, .ConfirmDelete)
         }
     }
-    ui.kit.dialog(mut v, "info-dialog", app.info_open, "Info", .Light, .CloseInfo) { mut v =>
-        let t = ui.Theme.light()
+    ui.kit.dialog(mut v, "info-dialog", app.info_open, "Info", kit_theme(), .CloseInfo) { mut v =>
+        let t = palette()
         if selected_entry(app) is .Some(entry) {
             labeled_info(mut v, "info-name", "Name", entry.name)
             labeled_info(mut v, "info-path", "Path", display_remote_path(entry.path))
@@ -3009,15 +3243,15 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             kit_btn(mut v, "info-close", "Close", .Primary, false, .CloseInfo)
         }
     }
-    ui.kit.dialog(mut v, "mkdir-dialog", app.mkdir_open, "New Folder", .Light, .CancelMkdir) { mut v =>
+    ui.kit.dialog(mut v, "mkdir-dialog", app.mkdir_open, "New Folder", kit_theme(), .CancelMkdir) { mut v =>
         labeled(mut v, "mkdir-name", "Name", app.folder.clone(), |move s| Msg.Folder(s))
         v.row("mkdir-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             kit_btn(mut v, "mkdir-cancel", "Cancel", .Secondary, false, .CancelMkdir)
             kit_btn(mut v, "mkdir-ok", "Create", .Primary, false, .ConfirmMkdir)
         }
     }
-    ui.kit.dialog(mut v, "forget-dialog", app.forget_open, "Remove Connection", .Light, .CancelForget) { mut v =>
-        let t = ui.Theme.light()
+    ui.kit.dialog(mut v, "forget-dialog", app.forget_open, "Remove Connection", kit_theme(), .CancelForget) { mut v =>
+        let t = palette()
         let name = if History.find(app.history, app.forget_id) is .Some(found) { Connection.title(found) } else { "this connection" }
         v.text("forget-copy", "Remove $name from history?", v.style(ui.Style { color: .Some(t.text) }))
         v.row("forget-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
@@ -3025,8 +3259,8 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             kit_btn(mut v, "forget-ok", "Remove", .Primary, false, .ConfirmForget)
         }
     }
-    ui.kit.dialog(mut v, "about-dialog", app.about_open, "About Preen", .Light, .CloseAbout) { mut v =>
-        let t = ui.Theme.light()
+    ui.kit.dialog(mut v, "about-dialog", app.about_open, "About Preen", kit_theme(), .CloseAbout) { mut v =>
+        let t = palette()
         v.text("about-name", "Preen", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, ui.FACE_BOLD) }))
         labeled_info(mut v, "about-version", "Version", app_version())
         v.row("about-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
@@ -3034,8 +3268,8 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             kit_btn(mut v, "about-close", "Close", .Primary, false, .CloseAbout)
         }
     }
-    ui.kit.dialog(mut v, "update-dialog", app.update_open, "Update Preen", .Light, .DismissUpdate) { mut v =>
-        let t = ui.Theme.light()
+    ui.kit.dialog(mut v, "update-dialog", app.update_open, "Update Preen", kit_theme(), .DismissUpdate) { mut v =>
+        let t = palette()
         let note = if app.update_note.len() == 0 { "A newer Preen is available." } else { app.update_note.clone() }
         v.text("update-copy", note, v.style(ui.Style { color: .Some(t.text) }))
         v.row("update-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
@@ -3043,8 +3277,8 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             kit_btn(mut v, "update-install", "Install", .Primary, false, .InstallUpdate)
         }
     }
-    ui.kit.dialog(mut v, "login-dialog", app.login_open, "AWS Login", .Light, .CancelLogin) { mut v =>
-        let t = ui.Theme.light()
+    ui.kit.dialog(mut v, "login-dialog", app.login_open, "AWS Login", kit_theme(), .CancelLogin) { mut v =>
+        let t = palette()
         let profile = if app.login_profile.len() == 0 { "this profile" } else { app.login_profile.clone() }
         v.text("login-copy", "The AWS session for $profile has expired. Sign in again?", v.style(ui.Style { color: .Some(t.text) }))
         v.row("login-actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
@@ -3054,8 +3288,8 @@ priv fn draw_overlays(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     }
 }
 
-priv fn labeled_info(mut v: ui.View<Msg>, key: str, label: str, value: str) {
-    let t = ui.Theme.light()
+priv fn labeled_info(mut v: ui.View<Msg>, key: str, label: str, value: str) needs { MenuSys } {
+    let t = palette()
     v.row("$key-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         v.text_box("$key-label", label, .Fixed { pt: 72.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
         v.text("$key-value", value, v.style(ui.Style { color: .Some(t.text) }))
@@ -3069,8 +3303,8 @@ priv fn clip_cell(mut v: ui.View<Msg>, key: str, text: str, width: ui.Sizing, st
     }
 }
 
-priv fn header_cell(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing) {
-    let t = ui.Theme.light()
+priv fn header_cell(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing) needs { MenuSys } {
+    let t = palette()
     clip_cell(mut v, key, label, width, v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, 0) }))
 }
 
@@ -3083,7 +3317,7 @@ priv fn history_header_label(app: App, label: str, column: str) -> str {
     if app.history_sort_desc { "$label ↓" } else { "$label ↑" }
 }
 
-priv fn history_header(app: App, mut v: ui.View<Msg>, key: str, label: str, column: str, width: ui.Sizing) {
+priv fn history_header(app: App, mut v: ui.View<Msg>, key: str, label: str, column: str, width: ui.Sizing) needs { MenuSys } {
     header_cell(mut v, key, history_header_label(app, label, column), width)
     if !opening_connection(app) { v.on_click(Msg.SortHistory(column.clone())) }
 }
@@ -3110,15 +3344,15 @@ priv fn draw_file_icon(mut v: ui.View<Msg>, key: str, name: str, dir: bool) {
     v.icon(key, file_icon_spec(name, dir), file_icon_size(), ui.IconSpec { kind: ui.IconKind.File, tint: ui.IconTint.Native {} })
 }
 
-priv fn name_header(mut v: ui.View<Msg>, key: str, label: str) {
+priv fn name_header(mut v: ui.View<Msg>, key: str, label: str) needs { MenuSys } {
     v.row(key, ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
         v.spacer("$key-icon", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 })
         header_cell(mut v, "$key-label", label, .Fill)
     }
 }
 
-priv fn draw_home(app: App, mut v: ui.View<Msg>) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn draw_home(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
+    let t = palette()
     let opening = opening_connection(app)
     let fade = if opening {
         v.style(ui.Style { opacity: 0.45, group_opacity: true })
@@ -3137,11 +3371,11 @@ priv fn draw_home(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             history_header(app, mut v, "h-path", "Path", "path", .Fixed { pt: 140.0 })
             header_cell(mut v, "h-act", "", .Fixed { pt: 36.0 })
         }
-        ui.kit.divider_h(mut v, "hist-div", .Light)
+        ui.kit.divider_h(mut v, "hist-div", kit_theme())
         let rows = history_rows(app)
         v.scroll("history", ui.Box { h: .Fill }) { mut v =>
             if rows.len() == 0 {
-                ui.kit.empty_state(mut v, "empty-hist", "", "No connections yet", "Open a connection to add it to this history.", "Open Connection", .Light, .Some(.OpenConnect))
+                ui.kit.empty_state(mut v, "empty-hist", "", "No connections yet", "Open a connection to add it to this history.", "Open Connection", kit_theme(), .Some(.OpenConnect))
             }
             let select_bg = highlight()
             let select_fg = highlight_ink(select_bg)
@@ -3193,13 +3427,13 @@ priv fn draw_home(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     }
 }
 
-priv fn connect_label(mut v: ui.View<Msg>, key: str, label: str) {
-    let t = ui.Theme.light()
+priv fn connect_label(mut v: ui.View<Msg>, key: str, label: str) needs { MenuSys } {
+    let t = palette()
     v.text_box(key, label, .Fixed { pt: 92.0 }, .Hug, v.style(ui.Style { color: .Some(t.muted) }))
 }
 
-priv fn draw_connect_primary(app: App, mut v: ui.View<Msg>) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn draw_connect_primary(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
+    let t = palette()
     if app.protocol == 0 {
         v.row("host-port", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             connect_label(mut v, "host-label", "Server")
@@ -3217,7 +3451,7 @@ priv fn draw_connect_primary(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             connect_label(mut v, "profile-label", "AWS profile")
             v.col("profile-select", ui.Box { w: .Fill }) { mut v =>
                 let labels = profile_labels(app.clone())
-                ui.kit.select(mut v, "profile", "No saved profile", labels.view_of(), profile_index(app.clone()), app.profile_open, .Light, .ToggleProfiles, { i => Msg.PickProfile(i) })
+                ui.kit.select(mut v, "profile", "No saved profile", labels.view_of(), profile_index(app.clone()), app.profile_open, kit_theme(), .ToggleProfiles, { i => Msg.PickProfile(i) })
             }
             kit_btn(mut v, "reload-profiles", "Reload", .Ghost, false, .RefreshProfiles)
         }
@@ -3242,8 +3476,8 @@ priv fn draw_connect_primary(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     }
 }
 
-priv fn draw_connect_more(app: App, mut v: ui.View<Msg>) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn draw_connect_more(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
+    let t = palette()
     let tab = app.more_tab
     if tab == 0 {
         labeled(mut v, "nickname", "Nickname", app.nickname.clone(), |move s| Msg.Nickname(s))
@@ -3260,13 +3494,13 @@ priv fn draw_connect_more(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     }
 }
 
-priv fn draw_connect_dialog(app: App, mut v: ui.View<Msg>) needs { DragSys } {
+priv fn draw_connect_dialog(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
     if !app.connect_open || app.login_open { return }
-    let t = ui.Theme.light()
+    let t = palette()
     let stack_st = v.style(ui.Style {
         overlay: true
         blocks_input: true
-        bg: .Some(ui.Color.from_rgb(0x000000, 0.36))
+        bg: .Some(ui.Color.from_rgb(0x000000, if menu_dark() { 0.56 } else { 0.36 }))
     })
     v.stack("connect-dialog", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
         let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
@@ -3293,11 +3527,11 @@ priv fn draw_connect_dialog(app: App, mut v: ui.View<Msg>) needs { DragSys } {
                     v.row("proto-row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                         connect_label(mut v, "proto-label", "Connection")
                         v.col("proto-select", ui.Box { w: .Fill }) { mut v =>
-                            ui.kit.select(mut v, "proto", "SFTP", ["SFTP", "Amazon S3"], .Some(app.protocol), app.protocol_open, .Light, .ToggleProtocol, { i => Msg.Protocol(i) })
+                            ui.kit.select(mut v, "proto", "SFTP", ["SFTP", "Amazon S3"], .Some(app.protocol), app.protocol_open, kit_theme(), .ToggleProtocol, { i => Msg.Protocol(i) })
                         }
                     }
                     draw_connect_primary(app.clone(), mut v)
-                    ui.kit.divider_h(mut v, "more-div", .Light)
+                    ui.kit.divider_h(mut v, "more-div", kit_theme())
                     v.text("more-title", "More Options", v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, 0) }))
                     let tabs = if app.protocol == 0 { ["General", "SSH"] } else { ["General", "S3"] }
                     highlight_tabs(mut v, "more-tabs", tabs, app.more_tab, { i => Msg.MoreTab(i) })
@@ -3319,8 +3553,8 @@ priv fn draw_connect_dialog(app: App, mut v: ui.View<Msg>) needs { DragSys } {
     }
 }
 
-priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
+    let t = palette()
     let head = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(8.0, 5.0) })
     v.row("file-head", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
         v.spacer("f-tree", .Fixed { pt: 22.0 }, .Fixed { pt: 18.0 })
@@ -3329,7 +3563,7 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys } {
         header_cell(mut v, "f-mod", "Modified", .Fixed { pt: 150.0 })
         header_cell(mut v, "f-ext", "Extension", .Fixed { pt: 80.0 })
     }
-    ui.kit.divider_h(mut v, "file-div", .Light)
+    ui.kit.divider_h(mut v, "file-div", kit_theme())
     let rows = visible_rows(app)
     let select_bg = highlight()
     let select_fg = highlight_ink(select_bg)
@@ -3375,11 +3609,16 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys } {
                 }
                 let open_path = e.path.clone()
                 let click_path = e.path.clone()
+                let context_path = e.path.clone()
                 let open_dir = e.dir
                 let twist_end = indent + 22.0
                 v.on_click(Msg.Select(e.path.clone()))
-                v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move ev| {
-                    if ev.kind is .Down { button: .Left, clicks } {
+                v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down).with(ui.InputMask.Flag.Text), |move ev| {
+                    if ev.kind is .Text { text } {
+                        if typed_text(text, ev.mods) { .Send(.TypeAhead(text.clone())) } else { .Pass }
+                    } else if ev.kind is .Down { button: .Right, clicks: _ } {
+                        .Send(.ContextAt(context_path.clone(), ev.rect.x + ev.x, ev.rect.y + ev.y))
+                    } else if ev.kind is .Down { button: .Left, clicks } {
                         if ev.mods.cmd && !ev.mods.shift {
                             .Send(.SelectToggle(click_path.clone()))
                         } else if ev.mods.shift {
@@ -3407,7 +3646,18 @@ priv fn draw_browse(app: App, mut v: ui.View<Msg>) needs { DragSys } {
             }
         }
     }
-    attach_file_context(mut v, "")
+    v.on_right_click(Msg.Context(""))
+    v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Text).with(ui.InputMask.Flag.Down), |move ev| {
+        if ev.kind is .Text { text } {
+            if typed_text(text, ev.mods) { .Send(.TypeAhead(text.clone())) } else { .Pass }
+        } else if ev.kind is .Down { button: .Right, clicks: _ } {
+            .Send(.ContextAt("", ev.rect.x + ev.x, ev.rect.y + ev.y))
+        } else if ev.kind is .Down { button: .Left, clicks: _ } {
+            .Take
+        } else {
+            .Pass
+        }
+    })
 }
 
 priv fn transfer_progress(t: Transfer) -> f32 {
@@ -3417,8 +3667,8 @@ priv fn transfer_progress(t: Transfer) -> f32 {
     if pct > 1.0 { 1.0 } else { pct.to_f32() }
 }
 
-priv fn draw_transfers(app: App, mut v: ui.View<Msg>) needs { DragSys } {
-    let t = ui.Theme.light()
+priv fn draw_transfers(app: App, mut v: ui.View<Msg>) needs { DragSys, MenuSys } {
+    let t = palette()
     v.row("xfer-actions", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
         kit_btn(mut v, "xfer-back", "Back", .Secondary, false, .Back)
         kit_btn(mut v, "xfer-stop", "Stop", .Secondary, false, .StopTransfer)
@@ -3434,10 +3684,10 @@ priv fn draw_transfers(app: App, mut v: ui.View<Msg>) needs { DragSys } {
         header_cell(mut v, "x-prog", "Progress", .Fixed { pt: 140.0 })
         header_cell(mut v, "x-conn", "Connection", .Fixed { pt: 160.0 })
     }
-    ui.kit.divider_h(mut v, "xfer-div", .Light)
+    ui.kit.divider_h(mut v, "xfer-div", kit_theme())
     v.scroll("transfers", ui.Box { h: .Fill }) { mut v =>
         if app.queue.items.len() == 0 {
-            ui.kit.empty_state(mut v, "empty-xfer", "", "No transfers yet", "Upload or download a file to add it to this queue.", "Back", .Light, .Some(.Back))
+            ui.kit.empty_state(mut v, "empty-xfer", "", "No transfers yet", "Upload or download a file to add it to this queue.", "Back", kit_theme(), .Some(.Back))
         }
         for i in 0..app.queue.items.len() {
             let item = app.queue.items[i].clone()

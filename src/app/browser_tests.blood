@@ -154,6 +154,47 @@ test "cmd click toggles a path and shift click selects the visible range" {
     assert pick_only("").len() == 0
 }
 
+test "shift arrows extend the selection from the moving end" {
+    let rows = browser_rows([
+        browser_sample("docs", true),
+        browser_sample("notes.txt", false),
+        browser_sample("readme.txt", false)
+    ], [], [], false, "")
+    assert range_lead(rows, "/var/www/docs", true) == "/var/www/notes.txt"
+    assert range_lead(rows, "/var/www/notes.txt", true) == "/var/www/readme.txt"
+    assert range_lead(rows, "/var/www/readme.txt", true) == "/var/www/readme.txt"
+    assert range_lead(rows, "/var/www/readme.txt", false) == "/var/www/notes.txt"
+    assert range_lead(rows, "", true) == "/var/www/docs"
+    assert range_lead(rows, "", false) == "/var/www/readme.txt"
+    let extended = range_pick(rows, "/var/www/docs", range_lead(rows, "/var/www/docs", true))
+    assert extended.len() == 2
+    assert extended[0] == "/var/www/docs"
+    assert extended[1] == "/var/www/notes.txt"
+    let further = range_pick(rows, "/var/www/docs", range_lead(rows, "/var/www/notes.txt", true))
+    assert further.len() == 3
+    let shrunk = range_pick(rows, "/var/www/docs", range_lead(rows, "/var/www/readme.txt", false))
+    assert shrunk.len() == 2
+    assert shrunk[1] == "/var/www/notes.txt"
+}
+
+test "typing a prefix selects the matching file and a repeated letter cycles" {
+    let rows = browser_rows([
+        browser_sample("docs", true),
+        browser_sample("notes.txt", false),
+        browser_sample("readme.txt", false),
+        browser_sample("Readme.md", false)
+    ], [], [], false, "")
+    assert type_ahead_match(rows, "", "n") is .Some("/var/www/notes.txt")
+    assert type_ahead_match(rows, "", "N") is .Some("/var/www/notes.txt")
+    assert type_ahead_match(rows, "/var/www/notes.txt", "no") is .Some("/var/www/notes.txt")
+    assert type_ahead_match(rows, "", "re") is .Some("/var/www/Readme.md")
+    assert type_ahead_match(rows, "/var/www/Readme.md", "rr") is .Some("/var/www/readme.txt")
+    assert type_ahead_match(rows, "/var/www/readme.txt", "rr") is .Some("/var/www/Readme.md")
+    assert type_ahead_match(rows, "", "z") is .None
+    assert repeated_prefix("r") == false
+    assert repeated_prefix("rr")
+}
+
 test "delete removes nested items first and names a multi-item confirmation" {
     let ordered = deepest_first([
         browser_sample("docs", true),

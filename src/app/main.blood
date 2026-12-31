@@ -131,9 +131,46 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Stdio } {
     1
 }
 
+@derive(Copy, Eq)
+priv enum Win {
+    Main
+    Menu
+}
+
 priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, DragSys, MenuSys } {
     let state = App.fresh()
-    ui.app.run("Preen", 1080.0, 720.0, state, { s, mut v => App.draw(s, mut v) }, { mut s, move msg, mut cmds => App.update(mut s, move msg, mut cmds) })
+    let runner = ui.app.Runner.open<Win, Msg>()
+    defer runner.close()
+    // Native chrome follows the system appearance, matching the palette Preen draws.
+    let opened = false
+    while runner.next(mut state, { s, mut sh =>
+        let theme = if menu_dark() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        sh.window_with(Win.Main, "Preen", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size { w: 1080.0, h: 720.0 } }
+            theme
+        })
+        if App.menu_window(s) is .Some(place) {
+            let (x, y, w, h) = place
+            sh.window_with(Win.Menu, "Preen Menu", ui.app.WindowSpec {
+                kind: .OverlayHud {
+                    size: ui.Size { w, h }
+                    origin: .Some(ui.app.Point { x, y })
+                    close: .Close
+                }
+                theme
+            })
+        }
+    }, { id, s, mut v =>
+        match id {
+            .Main => App.draw(s, mut v)
+            .Menu => App.draw_menu_window(s, mut v)
+        }
+    }, { mut s, move msg, mut cmds => App.update(mut s, move msg, mut cmds) }) {
+        if !opened && !runner.is_open(Win.Main) { return 2u8 }
+        opened = true
+    }
+    if !opened { return 2u8 }
+    0u8
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {

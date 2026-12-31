@@ -159,7 +159,7 @@ pub fn run_remote_job(job: RemoteJob) -> RemoteResult needs { std.sys.Env, std.s
         try remote_delete(session, job.path, job.dir)
     } else if job.op == "rename" {
         try remote_rename(session, job.path, job.dest, job.dir)
-    } else if job.op == "fetch" || job.op == "edit" || job.op == "preview" || job.op == "openwith" {
+    } else if job.op == "fetch" || job.op == "edit" || job.op == "preview" || job.op == "openwith" || job.op == "editwith" {
         try remote_download(session, job.path, job.local)
     } else {
         .Err(Fail.of("unknown remote operation"))

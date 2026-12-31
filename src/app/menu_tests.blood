@@ -1,14 +1,15 @@
 namespace preen
 
-test "file menu includes open, open with, edit, download, rename, delete, and info" {
+test "file menu includes open, open with, edit, edit with, download, rename, delete, and info" {
     let entries = browser_menu_entries(.Some(Entry { name: "notes.txt", path: "/notes.txt", dir: false }))
     assert browser_menu_id(entries, 0) == "open"
     assert browser_menu_id(entries, 1) == "openwith"
     assert browser_menu_id(entries, 2) == "edit"
-    assert browser_menu_id(entries, 3) == "download"
-    assert browser_menu_id(entries, 5) == "rename"
-    assert browser_menu_id(entries, 6) == "delete"
-    assert browser_menu_id(entries, 8) == "info"
+    assert browser_menu_id(entries, 3) == "editwith"
+    assert browser_menu_id(entries, 4) == "download"
+    assert browser_menu_id(entries, 6) == "rename"
+    assert browser_menu_id(entries, 7) == "delete"
+    assert browser_menu_id(entries, 9) == "info"
 }
 
 test "folder menu skips edit and empty space offers folder actions" {
@@ -16,6 +17,7 @@ test "folder menu skips edit and empty space offers folder actions" {
     assert browser_menu_id(folder, 0) == "open"
     assert browser_menu_id(folder, 1) == "download"
     assert browser_menu_id(folder, 1) != "openwith"
+    assert browser_menu_id(folder, 1) != "editwith"
     assert browser_menu_id(folder, 3) == "rename"
     let empty = browser_menu_entries(.None)
     assert browser_menu_id(empty, 0) == "upload"
@@ -51,19 +53,30 @@ test "edit watch notices a save by time or size" {
     assert edit_changed(10, 4, 10, 8)
 }
 
-test "open with submenu lists apps and ends with Other" {
+test "open with and edit with submenus list apps and end with Other" {
     let apps: Vec<OpenApp> = [
         OpenApp { name: "TextEdit", path: "/System/Applications/TextEdit.app" },
         OpenApp { name: "Preview", path: "/System/Applications/Preview.app" },
     ]
-    let entries = open_with_menu_entries(apps)
+    let entries = app_menu_entries(apps, "openwith")
     assert browser_menu_id(entries, 0) == "openwith-0"
     assert browser_menu_id(entries, 1) == "openwith-1"
     assert browser_menu_id(entries, 2) == "openwith-other"
-    assert open_with_app_index("openwith-1") == .Some(1)
-    assert open_with_app_index("openwith-other") == .None
-    let empty = open_with_menu_entries([])
+    assert app_menu_index("openwith-1", "openwith") == .Some(1)
+    assert app_menu_index("openwith-other", "openwith") == .None
+    assert app_menu_path(apps, "openwith-1", "openwith") == "/System/Applications/Preview.app"
+    assert app_menu_path(apps, "openwith-other", "openwith") == ""
+    let edit = app_menu_entries(apps, "editwith")
+    assert browser_menu_id(edit, 0) == "editwith-0"
+    assert browser_menu_id(edit, 1) == "editwith-1"
+    assert browser_menu_id(edit, 2) == "editwith-other"
+    assert app_menu_index("editwith-0", "editwith") == .Some(0)
+    assert app_menu_path(apps, "editwith-0", "editwith") == "/System/Applications/TextEdit.app"
+    let empty = app_menu_entries([], "openwith")
     assert browser_menu_id(empty, 0) == "openwith-other"
+    assert app_menu_parent("openwith")
+    assert app_menu_parent("editwith")
+    assert !app_menu_parent("edit")
 }
 
 test "open with app list keeps name and path" {
@@ -83,24 +96,65 @@ test "mac lists applications that can open a text file" {
     }
 }
 
-test "submenu opens beside the open with row and stays inside the window" {
+test "submenu opens beside the open with and edit with rows" {
     let entries = browser_menu_entries(.Some(Entry { name: "notes.txt", path: "/notes.txt", dir: false }))
+    assert menu_entry_index(entries, "openwith") == 1
+    assert menu_entry_index(entries, "editwith") == 3
     assert menu_row_top(entries, 1) == 34.0
-    let (x, y) = submenu_origin(40.0, 80.0, 200.0, 34.0, 220.0, 92.0, 1080.0, 720.0)
+    assert menu_row_top(entries, 3) == 94.0
+    let screen = window_menu_screen(1080.0, 720.0)
+    let (x, y) = submenu_origin(40.0, 80.0, 200.0, 34.0, 240.0, 92.0, screen)
     assert x == 236.0
     assert y == 114.0
-    let (flipped, _) = submenu_origin(900.0, 80.0, 200.0, 34.0, 220.0, 92.0, 1080.0, 720.0)
-    assert flipped == 684.0
+    let (flipped, _) = submenu_origin(900.0, 80.0, 200.0, 34.0, 240.0, 92.0, screen)
+    assert flipped == 664.0
+    let (_, edit_y) = submenu_origin(40.0, 80.0, 200.0, 94.0, 240.0, 92.0, screen)
+    assert edit_y == 174.0
 }
 
-test "menu opens on its anchor and stays inside the window" {
+test "submenu leaves the window when the screen continues past its edge" {
+    let screen = MenuScreen { left: 0.0, top: 0.0, right: 1600.0, bottom: 900.0 }
+    let (x, y) = submenu_origin(900.0, 80.0, 200.0, 34.0, 240.0, 92.0, screen)
+    assert x == 1096.0
+    assert y == 114.0
+}
+
+test "menu opens on its anchor and may leave the window" {
     let entries = path_menu_entries("/home/admin")
-    assert menu_height(entries) == 8.0 + 28.0 + 28.0 + 28.0
-    let (x, y) = menu_origin(120.0, 80.0, 280.0, 92.0, 1080.0, 720.0, false)
+    assert menu_height(entries) == 8.0 + 28.0 + 2.0 + 28.0 + 2.0 + 28.0
+    let window = window_menu_screen(1080.0, 720.0)
+    let (x, y) = menu_origin(120.0, 80.0, 280.0, 92.0, window, false)
     assert x == 120.0
     assert y == 80.0
-    let (right, _) = menu_origin(1060.0, 80.0, 200.0, 40.0, 1080.0, 720.0, true)
+    let (right, _) = menu_origin(1060.0, 80.0, 200.0, 40.0, window, true)
     assert right == 860.0
-    let (_, flipped) = menu_origin(40.0, 700.0, 200.0, 120.0, 1080.0, 720.0, false)
+    let (_, flipped) = menu_origin(40.0, 700.0, 200.0, 120.0, window, false)
     assert flipped == 580.0
+    let screen = MenuScreen { left: -40.0, top: -20.0, right: 1400.0, bottom: 980.0 }
+    let (past, _) = menu_origin(1000.0, 80.0, 200.0, 40.0, screen, false)
+    assert past == 1000.0
+    let (_, below) = menu_origin(40.0, 700.0, 200.0, 120.0, screen, false)
+    assert below == 700.0
+}
+
+test "menu host origin follows the window content on both screen axes" {
+    let local = menu_screen_local(100.0, 50.0, 720.0, 0.0, 0.0, 1440.0, 900.0, true)
+    assert local.left == -100.0
+    assert local.top == -130.0
+    assert local.right == 1340.0
+    assert local.bottom == 770.0
+    let (hx, hy) = menu_host_origin(100.0, 50.0, 720.0, 20.0, 40.0, 120.0, true)
+    assert hx == 120.0
+    assert hy == 610.0
+    let down = menu_screen_local(100.0, 50.0, 720.0, 0.0, 0.0, 1440.0, 900.0, false)
+    assert down.top == -50.0
+    let (_, dy) = menu_host_origin(100.0, 50.0, 720.0, 20.0, 40.0, 120.0, false)
+    assert dy == 90.0
+}
+
+test "dark palette is the dark theme and light palette is the light theme" {
+    assert palette_for(true).bg == ui.Theme.dark().bg
+    assert palette_for(false).bg == ui.Theme.light().bg
+    assert palette_for(true).text == ui.Theme.dark().text
+    assert palette_for(false).text == ui.Theme.light().text
 }

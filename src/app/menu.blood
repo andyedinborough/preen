@@ -7,6 +7,7 @@ pub fn browser_menu_entries(entry: Option<Entry>) -> Vec<ui.kit.MenuEntry> {
         if !e.dir {
             out.push(.Action { id: "openwith", label: "Open with...", shortcut: "›" })
             out.push(.Action { id: "edit", label: "Edit" })
+            out.push(.Action { id: "editwith", label: "Edit with...", shortcut: "›" })
         }
         out.push(.Action { id: "download", label: "Download" })
         out.push(.Separator)
@@ -47,25 +48,81 @@ pub fn connection_menu_entries() -> Vec<ui.kit.MenuEntry> {
     out
 }
 
-/// Applications that can open the file, with Other... last.
-pub fn open_with_menu_entries(apps: Vec<OpenApp>) -> Vec<ui.kit.MenuEntry> {
+/// True for the Open with and Edit with parent rows.
+pub fn app_menu_parent(id: str) -> bool {
+    id == "openwith" || id == "editwith"
+}
+
+/// Applications that can open the file, with Other... last. `kind` is "openwith" or "editwith".
+pub fn app_menu_entries(apps: Vec<OpenApp>, kind: str) -> Vec<ui.kit.MenuEntry> {
     let out: Vec<ui.kit.MenuEntry> = []
     for i in 0..apps.len() {
-        out.push(.Action { id: "openwith-$i", label: apps[i].name.clone() })
+        out.push(.Action { id: "$kind-$i", label: apps[i].name.clone() })
     }
-    out.push(.Action { id: "openwith-other", label: "Other..." })
+    out.push(.Action { id: "$kind-other", label: "Other..." })
     out
 }
 
-/// Index encoded in an open-with submenu id, or none for Other... and unknown ids.
-pub fn open_with_app_index(action: str) -> Option<u64> {
-    if !action.starts_with("openwith-") || action == "openwith-other" { return .None }
-    let digits: view str = action[9..action.len()]
+/// Index encoded in an app submenu id, or none for Other... and unknown ids.
+pub fn app_menu_index(action: str, kind: str) -> Option<u64> {
+    let prefix = "$kind-"
+    if !action.starts_with(prefix) || action == "$kind-other" { return .None }
+    let digits: view str = action[prefix.len()..action.len()]
     let n = std.num.parse_u64(digits.to_owned()) catch {
         std.Malformed { .. } => return .None
         std.Overflow { .. } => return .None
     }
     .Some(n)
+}
+
+/// Local application path for a submenu action, or empty for Other... and unknown ids.
+pub fn app_menu_path(apps: Vec<OpenApp>, action: str, kind: str) -> str {
+    if app_menu_index(action, kind) is .Some(i) {
+        if i < apps.len() { return apps[i].path.clone() }
+    }
+    ""
+}
+
+/// Index of a menu action id, or 0 when the id is missing.
+pub fn menu_entry_index(entries: Vec<ui.kit.MenuEntry>, id: str) -> u64 {
+    for i in 0..entries.len() {
+        if browser_menu_id(entries, i.to_u32()) == id { return i }
+    }
+    0
+}
+
+/// Visible screen in window-local coordinates, y down from the window's top-left.
+/// The rectangle may extend outside the window so a menu can leave it.
+@derive(Copy)
+pub struct MenuScreen {
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+}
+
+/// Screen bounds that match the window, used when the host cannot report the display.
+pub fn window_menu_screen(view_w: f32, view_h: f32) -> MenuScreen {
+    MenuScreen { left: 0.0, top: 0.0, right: view_w, bottom: view_h }
+}
+
+/// Converts a host screen rectangle into window-local coordinates.
+/// Host rectangles use a bottom-left origin when `y_up` is true.
+pub fn menu_screen_local(content_x: f32, content_y: f32, content_h: f32, screen_x: f32, screen_y: f32, screen_w: f32, screen_h: f32, y_up: bool) -> MenuScreen {
+    let left = screen_x - content_x
+    let top = if y_up {
+        (content_y + content_h) - (screen_y + screen_h)
+    } else {
+        screen_y - content_y
+    }
+    MenuScreen { left, top, right: left + screen_w, bottom: top + screen_h }
+}
+
+/// Host origin of a window whose top-left sits at `local_x`, `local_y` in the main window.
+pub fn menu_host_origin(content_x: f32, content_y: f32, content_h: f32, local_x: f32, local_y: f32, win_h: f32, y_up: bool) -> (f32, f32) {
+    let x = content_x + local_x
+    let y = if y_up { content_y + content_h - local_y - win_h } else { content_y + local_y }
+    (x, y)
 }
 
 /// Top of a menu row, including panel padding and gaps between rows.
@@ -74,34 +131,36 @@ pub fn menu_row_top(entries: Vec<ui.kit.MenuEntry>, index: u64) -> f32 {
     let last = if index < entries.len() { index } else { entries.len() }
     for i in 0..last {
         match entries[i] {
-            ui.kit.MenuEntry.Separator => y += 11.0
-            ui.kit.MenuEntry.SectionHeader { label: _ } => y += 26.0
+            ui.kit.MenuEntry.Separator => y += 3.0
+            ui.kit.MenuEntry.SectionHeader { label: _ } => y += 28.0
             ui.kit.MenuEntry.Action { id: _, label: _, shortcut: _, disabled: _, destructive: _ } => y += 30.0
         }
     }
     y
 }
 
-/// Places a submenu beside its parent row, keeping the panel inside the window.
-pub fn submenu_origin(left: f32, top: f32, width: f32, row_y: f32, sub_w: f32, sub_h: f32, view_w: f32, view_h: f32) -> (f32, f32) {
+fn clamp_span(start: f32, size: f32, lo: f32, hi: f32) -> f32 {
+    let margin: f32 = 8.0
+    let min_v = lo + margin
+    let max_v = hi - margin - size
+    if max_v < min_v { return min_v }
+    if start < min_v { return min_v }
+    if start > max_v { return max_v }
+    start
+}
+
+/// Places a submenu beside its parent row. The panel may leave the window and stays on `screen`.
+pub fn submenu_origin(left: f32, top: f32, width: f32, row_y: f32, sub_w: f32, sub_h: f32, screen: MenuScreen) -> (f32, f32) {
     let margin: f32 = 8.0
     let right = left + width - 4.0
-    let x = if right + sub_w + margin <= view_w {
+    let x = if right + sub_w + margin <= screen.right {
         right
     } else {
         let flipped = left - sub_w + 4.0
-        if flipped < margin { margin } else { flipped }
+        clamp_span(flipped, sub_w, screen.left, screen.right)
     }
-    let y = top + row_y
-    let placed = if view_h > sub_h + margin * 2.0 && y + sub_h > view_h - margin {
-        let flipped = view_h - margin - sub_h
-        if flipped < margin { margin } else { flipped }
-    } else if y < margin {
-        margin
-    } else {
-        y
-    }
-    (x, placed)
+    let y = clamp_span(top + row_y, sub_h, screen.top, screen.bottom)
+    (x, y)
 }
 
 pub fn browser_menu_id(entries: Vec<ui.kit.MenuEntry>, index: u32) -> str {
@@ -117,38 +176,30 @@ pub fn edit_changed(modified_ns: i64, size: u64, next_ns: i64, next_size: u64) -
     modified_ns != next_ns || size != next_size
 }
 
-/// Height of a menu panel, including padding, rows, and separators.
+/// Height of a menu panel, including padding, rows, separators, and gaps.
 pub fn menu_height(entries: Vec<ui.kit.MenuEntry>) -> f32 {
     let h: f32 = 8.0
     for i in 0..entries.len() {
+        if i > 0 { h += 2.0 }
         match entries[i] {
-            ui.kit.MenuEntry.Separator => h += 9.0
-            ui.kit.MenuEntry.SectionHeader { label: _ } => h += 24.0
+            ui.kit.MenuEntry.Separator => h += 1.0
+            ui.kit.MenuEntry.SectionHeader { label: _ } => h += 26.0
             ui.kit.MenuEntry.Action { id: _, label: _, shortcut: _, disabled: _, destructive: _ } => h += 28.0
         }
     }
     h
 }
 
-/// Places a menu at its anchor, keeping the panel inside the window.
-pub fn menu_origin(anchor_x: f32, anchor_y: f32, width: f32, height: f32, view_w: f32, view_h: f32, align_end: bool) -> (f32, f32) {
-    let margin: f32 = 8.0
+/// Places a menu at its anchor. The panel may leave the window and stays on `screen`.
+pub fn menu_origin(anchor_x: f32, anchor_y: f32, width: f32, height: f32, screen: MenuScreen, align_end: bool) -> (f32, f32) {
     let left = if align_end { anchor_x - width } else { anchor_x }
-    let x = if view_w > width + margin * 2.0 {
-        std.num.clamp(left, margin, view_w - width - margin)
-    } else if left < margin {
-        margin
-    } else {
-        left
-    }
+    let x = clamp_span(left, width, screen.left, screen.right)
     let below = anchor_y
-    let y = if view_h > height + margin * 2.0 && below + height > view_h - margin {
+    let y = if below + height > screen.bottom - 8.0 {
         let flipped = anchor_y - height
-        if flipped < margin { margin } else { flipped }
-    } else if below < margin {
-        margin
+        if flipped >= screen.top + 8.0 { flipped } else { clamp_span(below, height, screen.top, screen.bottom) }
     } else {
-        below
+        clamp_span(below, height, screen.top, screen.bottom)
     }
     (x, y)
 }

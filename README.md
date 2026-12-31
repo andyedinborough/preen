@@ -18,11 +18,13 @@ It keeps one list of connection history, browses remote folders with native file
 - Folder tree with Filename, Size, Modified, and Extension columns
 - Dotfiles stay hidden until Hidden Files is turned on
 - Native file and folder icons
-- Right-click menu to open, open with a listed app or Other..., edit, download, rename, delete, and inspect files
-- Click, Command-click, and Shift-click select one or more files and folders
+- Right-click menu to open, open with or edit with a listed app or Other..., download, rename, delete, and inspect files
+- Click, Command-click, Shift-click, and Shift-Up or Shift-Down select one or more files and folders
+- Type a file name in the list to jump to that item
 - Spacebar Quick Look preview for the selected file
 - Command-Down opens the selected folder or file
 - Command-Delete deletes the selected files and folders
+- Dark theme follows the system appearance
 
 ## Requirements
 

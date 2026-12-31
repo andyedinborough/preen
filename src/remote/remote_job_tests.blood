@@ -33,9 +33,9 @@ test "unknown remote operation fails without contacting a server" {
     }
 }
 
-test "preview, edit, and open with are download operations" {
+test "preview, edit, open with, and edit with are download operations" {
     provide { std.sys.Host } {
-        for op in ["fetch", "edit", "preview", "openwith"] {
+        for op in ["fetch", "edit", "preview", "openwith", "editwith"] {
             let job = RemoteJob {
                 id: "r1"
                 op: op.clone()

@@ -19,8 +19,15 @@ static NSString *const PreenUpdateTitle = @"Check for Updates…";
 @end
 
 static NSWindow *preen_window(void) {
-    if (NSApp.keyWindow) return NSApp.keyWindow;
-    if (NSApp.mainWindow) return NSApp.mainWindow;
+    NSWindow *key = NSApp.keyWindow;
+    if (key && ![key isKindOfClass:[NSPanel class]]) return key;
+    NSWindow *main = NSApp.mainWindow;
+    if (main && ![main isKindOfClass:[NSPanel class]]) return main;
+    for (NSWindow *window in NSApp.windows) {
+        if (window.isVisible && ![window isKindOfClass:[NSPanel class]]) return window;
+    }
+    if (key) return key;
+    if (main) return main;
     for (NSWindow *window in NSApp.windows) {
         if (window.isVisible) return window;
     }
@@ -151,6 +158,124 @@ int32_t preen_menu_take_update(void) {
     if (!state.updateRequested) return 0;
     state.updateRequested = NO;
     return 1;
+}
+
+static BOOL g_menu_dismiss = NO;
+static BOOL g_menu_watching = NO;
+static id g_menu_monitor = nil;
+static id g_menu_resign = nil;
+
+static void preen_menu_note_dismiss(void) {
+    g_menu_dismiss = YES;
+    preen_wake_ui();
+}
+
+// Content rectangle of the main window in screen points, bottom-left origin.
+int32_t preen_menu_content_frame(float *out, size_t cap) {
+    if (!out || cap < 4) return 0;
+    if (![NSThread isMainThread]) return 0;
+    NSWindow *window = preen_window();
+    if (!window || !window.contentView) return 0;
+    NSRect local = [window.contentView convertRect:window.contentView.bounds toView:nil];
+    NSRect screen = [window convertRectToScreen:local];
+    out[0] = (float)screen.origin.x;
+    out[1] = (float)screen.origin.y;
+    out[2] = (float)screen.size.width;
+    out[3] = (float)screen.size.height;
+    return 1;
+}
+
+// Visible frame of the screen that holds the main window, bottom-left origin.
+int32_t preen_menu_screen_frame(float *out, size_t cap) {
+    if (!out || cap < 4) return 0;
+    if (![NSThread isMainThread]) return 0;
+    NSWindow *window = preen_window();
+    NSScreen *screen = window.screen ?: NSScreen.mainScreen;
+    if (!screen) return 0;
+    NSRect visible = screen.visibleFrame;
+    out[0] = (float)visible.origin.x;
+    out[1] = (float)visible.origin.y;
+    out[2] = (float)visible.size.width;
+    out[3] = (float)visible.size.height;
+    return 1;
+}
+
+int32_t preen_menu_y_up(void) {
+    return 1;
+}
+
+int32_t preen_menu_watch(int32_t on) {
+    if (![NSThread isMainThread]) return 0;
+    if (on) {
+        if (g_menu_watching) return 1;
+        g_menu_watching = YES;
+        g_menu_dismiss = NO;
+        NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+        g_menu_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+            NSWindow *main = preen_window();
+            NSWindow *hit = event.window;
+            if (hit && hit != main && [hit isKindOfClass:[NSPanel class]]) return event;
+            if (hit && hit == main) return event;
+            preen_menu_note_dismiss();
+            return event;
+        }];
+        g_menu_resign = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            (void)note;
+            preen_menu_note_dismiss();
+        }];
+        return g_menu_monitor ? 1 : 0;
+    }
+    if (g_menu_monitor) {
+        [NSEvent removeMonitor:g_menu_monitor];
+        g_menu_monitor = nil;
+    }
+    if (g_menu_resign) {
+        [[NSNotificationCenter defaultCenter] removeObserver:g_menu_resign];
+        g_menu_resign = nil;
+    }
+    g_menu_watching = NO;
+    g_menu_dismiss = NO;
+    return 1;
+}
+
+int32_t preen_menu_dismiss_pending(void) {
+    return g_menu_dismiss ? 1 : 0;
+}
+
+int32_t preen_menu_take_dismiss(void) {
+    if (!g_menu_dismiss) return 0;
+    g_menu_dismiss = NO;
+    return 1;
+}
+
+@interface PreenAppearance : NSObject
+@end
+
+@implementation PreenAppearance
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey, id> *)change context:(void *)context {
+    (void)keyPath;
+    (void)object;
+    (void)change;
+    (void)context;
+    preen_wake_ui();
+}
+@end
+
+static PreenAppearance *g_appearance = nil;
+
+static void preen_appearance_watch(void) {
+    if (g_appearance || !NSApp) return;
+    g_appearance = [PreenAppearance new];
+    [NSApp addObserver:g_appearance forKeyPath:@"effectiveAppearance" options:NSKeyValueObservingOptionNew context:NULL];
+}
+
+int32_t preen_menu_dark(void) {
+    preen_appearance_watch();
+    if (!NSApp) return 0;
+    NSAppearance *appearance = NSApp.effectiveAppearance;
+    if (!appearance) return 0;
+    NSAppearanceName name = [appearance bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
+    return [name isEqualToString:NSAppearanceNameDarkAqua] ? 1 : 0;
 }
 
 static BOOL preen_append_app(NSMutableData *data, NSMutableSet<NSString *> *seen, NSURL *url, size_t cap) {

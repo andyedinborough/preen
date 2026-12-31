@@ -239,6 +239,14 @@ pub fn pick_anchor(picked: Vec<str>, current: str) -> str {
     picked[picked.len() - 1].clone()
 }
 
+/// Lead path after moving a range selection by one visible row.
+pub fn range_lead(rows: Vec<BrowserRow>, lead: str, down: bool) -> str {
+    if list_neighbor(rows.len(), row_index(rows, lead), down) is .Some(i) {
+        return rows[i].entry.path.clone()
+    }
+    lead.clone()
+}
+
 priv fn path_depth(path: str) -> u64 {
     let depth: u64 = 0
     for ch in path.chars() {
@@ -266,6 +274,56 @@ pub fn deepest_first(move entries: Vec<Entry>) -> Vec<Entry> {
         }
     }
     entries
+}
+
+/// True when every character of `prefix` is the same letter, ignoring case.
+pub fn repeated_prefix(prefix: str) -> bool {
+    let text = std.text.lower(prefix)
+    let first: u32 = 0
+    let count: u64 = 0
+    for ch in text.chars() {
+        let unit: u32 = ch
+        if count == 0 { first = unit }
+        else if unit != first { return false }
+        count += 1
+    }
+    count >= 2
+}
+
+priv fn prefix_head(prefix: str) -> str {
+    let text = std.text.lower(prefix)
+    for ch in text.chars() {
+        let unit: u32 = ch
+        return std.text.from_scalar(unit)
+    }
+    ""
+}
+
+priv fn name_starts(name: str, prefix: str) -> bool {
+    std.text.lower(name).starts_with(std.text.lower(prefix))
+}
+
+/// Row chosen by typing ahead in the visible file list.
+/// A continued prefix stays on the current row when that name still matches.
+/// The same letter typed again moves to the next row that starts with it.
+pub fn type_ahead_match(rows: Vec<BrowserRow>, current: str, prefix: str) -> Option<str> {
+    if prefix.len() == 0 || rows.len() == 0 { return .None }
+    if repeated_prefix(prefix) {
+        let letter = prefix_head(prefix)
+        let start = if row_index(rows, current) is .Some(i) { i + 1 } else { 0 }
+        for step in 0..rows.len() {
+            let i = (start + step) % rows.len()
+            if name_starts(rows[i].entry.name, letter) { return .Some(rows[i].entry.path.clone()) }
+        }
+        return .None
+    }
+    if row_index(rows, current) is .Some(i) && name_starts(rows[i].entry.name, prefix) {
+        return .Some(current.clone())
+    }
+    for row in rows {
+        if name_starts(row.entry.name, prefix) { return .Some(row.entry.path.clone()) }
+    }
+    .None
 }
 
 /// Confirmation copy for one named item or a multi-item selection.
