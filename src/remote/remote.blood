@@ -32,6 +32,14 @@ pub fn remote_home(session: Session) -> str needs { std.sys.Env, std.sys.Fs, std
     sftp_pwd(session_sftp(session.connection, session.secret))?
 }
 
+pub fn remote_list_page(session: Session, path: str, token: str) -> ListPage needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if session.connection.protocol == "s3" {
+        s3_list_page(session_s3(session.connection, session.secret, session.session_token), path, token)?
+    } else {
+        ListPage { entries: sftp_list(session_sftp(session.connection, session.secret), path)? }
+    }
+}
+
 pub fn remote_list(session: Session, path: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
     if session.connection.protocol == "s3" {
         s3_list(session_s3(session.connection, session.secret, session.session_token), path)?

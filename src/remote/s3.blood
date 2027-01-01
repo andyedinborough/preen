@@ -430,7 +430,15 @@ pub fn parse_buckets(xml_text: str) -> Vec<Entry> fails { Fail } {
     out
 }
 
-pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails { Fail } {
+/// One S3 ListObjectsV2 page, including whether another page is waiting.
+@derive(Eq)
+pub struct ListPage {
+    pub entries: Vec<Entry>
+    pub truncated: bool = false
+    pub next: str = ""
+}
+
+pub fn parse_list_page(xml_text: str, bucket: str, prefix: str) -> ListPage fails { Fail } {
     let out: Vec<Entry> = []
     let scanner = xml.Scanner.new()
     scanner.push(std.bytes.of_str(xml_text))
@@ -441,6 +449,8 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
     let key = ""
     let size: u64 = 0
     let modified = ""
+    let truncated = false
+    let next = ""
     loop {
         let step = scanner.next() catch {
             _ => fail Fail.of("S3 object list XML is not valid")
@@ -461,11 +471,14 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
                     if name == "CommonPrefixes" { in_common = true }
                     if in_contents && (name == "Key" || name == "Size" || name == "LastModified") { take = name.clone() }
                     if in_common && name == "Prefix" { take = "CommonPrefix" }
+                    if !in_contents && !in_common && (name == "IsTruncated" || name == "NextContinuationToken") { take = name.clone() }
                 } else if token.kind is .Text && take.len() > 0 {
                     let value = xml.decode(token.content(buf))
                     if take == "Key" { key = value.clone() }
                     if take == "Size" { size = std.num.parse_u64(value.trim()) ?? 0 }
                     if take == "LastModified" { modified = short_modified(value) }
+                    if take == "IsTruncated" { truncated = value.trim() == "true" }
+                    if take == "NextContinuationToken" { next = value.trim() }
                     if take == "CommonPrefix" {
                         let p = value.trim()
                         if p != prefix {
@@ -484,7 +497,7 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
                     take = ""
                 } else if token.kind is .EndTag {
                     let name = local_name(token, buf)
-                    if name == "Key" || name == "Size" || name == "LastModified" || name == "Prefix" { take = "" }
+                    if name == "Key" || name == "Size" || name == "LastModified" || name == "Prefix" || name == "IsTruncated" || name == "NextContinuationToken" { take = "" }
                     if name == "Contents" {
                         if key.len() > 0 && !key.ends_with("/") && key != prefix {
                             out.push(Entry {
@@ -502,18 +515,24 @@ pub fn parse_list(xml_text: str, bucket: str, prefix: str) -> Vec<Entry> fails {
             }
         }
     }
-    out
+    ListPage { entries: out, truncated: truncated && next.len() > 0, next }
 }
 
-pub fn s3_list(target: S3Target, path: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
-    let (bucket, key) = s3_split(path)
-    if bucket.len() == 0 {
-        let empty: [u8] = []
-        let out_path = write_work_file("list", "")?
-        let (status, body) = s3_send(target, S3Op { method: "GET", bucket: "", key: "", query: "" }, empty, "", out_path, 60)?
-        remove_work_file(out_path)
-        return parse_buckets(expect_ok(status, body)?)?
+
+priv fn s3_browse_query(prefix: str, token: str) -> str {
+    let query = ""
+    if token.len() > 0 {
+        query.push("continuation-token=${uri_encode(token, false)}&")
     }
+    query.push("delimiter=%2F&list-type=2")
+    if prefix.len() > 0 {
+        query.push("&prefix=${uri_encode(prefix, false)}")
+    }
+    query
+}
+
+priv fn s3_prefix(path: str) -> (str, str) {
+    let (bucket, key) = s3_split(path)
     let prefix = if key.len() == 0 {
         ""
     } else if key.ends_with("/") {
@@ -521,16 +540,38 @@ pub fn s3_list(target: S3Target, path: str) -> Vec<Entry> needs { std.sys.Env, s
     } else {
         "$key/"
     }
-    let query = if prefix.len() == 0 {
-        "delimiter=%2F&list-type=2"
-    } else {
-        "delimiter=%2F&list-type=2&prefix=${uri_encode(prefix, false)}"
+    (bucket, prefix)
+}
+
+pub fn s3_list_page(target: S3Target, path: str, token: str) -> ListPage needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let (bucket, prefix) = s3_prefix(path)
+    if bucket.len() == 0 {
+        let empty: [u8] = []
+        let out_path = write_work_file("list", "")?
+        let (status, body) = s3_send(target, S3Op { method: "GET", bucket: "", key: "", query: "" }, empty, "", out_path, 60)?
+        remove_work_file(out_path)
+        return ListPage { entries: parse_buckets(expect_ok(status, body)?)? }
     }
     let empty: [u8] = []
     let out_path = write_work_file("list", "")?
-    let (status, body) = s3_send(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query: query.clone() }, empty, "", out_path, 60)?
+    let (status, body) = s3_send(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query: s3_browse_query(prefix, token) }, empty, "", out_path, 60)?
     remove_work_file(out_path)
-    parse_list(expect_ok(status, body)?, bucket, prefix)?
+    parse_list_page(expect_ok(status, body)?, bucket, prefix)?
+}
+
+pub fn s3_list(target: S3Target, path: str) -> Vec<Entry> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let page = s3_list_page(target, path, "")?
+    let entries = page.entries.clone()
+    let truncated = page.truncated
+    let next = page.next.clone()
+    loop (seen: str = next, more: bool = truncated, n: u64 = 0) {
+        if !more || seen.len() == 0 || n >= 100 { break }
+        let again = s3_list_page(target, path, seen)?
+        for entry in again.entries { entries.push(entry.clone()) }
+        if again.next == seen { break }
+        continue(again.next, again.truncated, n + 1)
+    }
+    entries
 }
 
 pub fn s3_download(target: S3Target, remote: str, local: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
@@ -647,17 +688,40 @@ priv fn parse_object_keys(xml_text: str) -> Vec<str> fails { Fail } {
     out
 }
 
-priv fn s3_list_keys(target: S3Target, bucket: str, prefix: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
-    let query = if prefix.len() == 0 {
-        "list-type=2"
-    } else {
-        "list-type=2&prefix=${uri_encode(prefix, false)}"
+priv fn s3_keys_query(prefix: str, token: str) -> str {
+    let query = ""
+    if token.len() > 0 {
+        query.push("continuation-token=${uri_encode(token, false)}&")
     }
-    let empty: [u8] = []
-    let out_path = write_work_file("keys", "")?
-    let (status, body) = s3_send(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query }, empty, "", out_path, 60)?
-    remove_work_file(out_path)
-    parse_object_keys(expect_ok(status, body)?)?
+    query.push("list-type=2")
+    if prefix.len() > 0 {
+        query.push("&prefix=${uri_encode(prefix, false)}")
+    }
+    query
+}
+
+priv fn parse_list_cursor(xml_text: str) -> (bool, str) fails { Fail } {
+    let page = parse_list_page(xml_text, "", "")?
+    (page.truncated, page.next)
+}
+
+priv fn s3_list_keys(target: S3Target, bucket: str, prefix: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    let keys: Vec<str> = []
+    let token = ""
+    loop (n: u64 = 0) {
+        if n >= 100 { break }
+        let empty: [u8] = []
+        let out_path = write_work_file("keys", "")?
+        let (status, body) = s3_send(target, S3Op { method: "GET", bucket: bucket.clone(), key: "", query: s3_keys_query(prefix, token) }, empty, "", out_path, 60)?
+        remove_work_file(out_path)
+        let xml_text = expect_ok(status, body)?
+        for key in parse_object_keys(xml_text)? { keys.push(key.clone()) }
+        let (truncated, next) = parse_list_cursor(xml_text)?
+        if !truncated || next.len() == 0 || next == token { break }
+        token = next
+        continue(n + 1)
+    }
+    keys
 }
 
 pub fn s3_rename(target: S3Target, remote: str, dest: str, dir: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {

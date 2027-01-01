@@ -12,6 +12,10 @@ test "remote result keeps a listing and a failure message" {
     assert decoded.entries.len() == 1
     assert decoded.listings.len() == 1
     assert decoded.listings[0].path == "/docs"
+    let paged = RemoteResult { ok: true, truncated: true, next: "page-2" }
+    let again_page: RemoteResult = std.json.decode(std.json.encode(paged))?
+    assert again_page.truncated
+    assert again_page.next == "page-2"
     let failed = RemoteResult { ok: false, message: "Permission denied" }
     let again: RemoteResult = std.json.decode(std.json.encode(failed))?
     assert !again.ok

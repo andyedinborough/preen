@@ -13,6 +13,7 @@ pub struct RemoteJob {
     pub dir: bool = false
     pub expanded: Vec<str> = []
     pub local: str = ""
+    pub token: str = ""
     pub result_path: str
 }
 
@@ -23,6 +24,8 @@ pub struct RemoteResult {
     pub home: str = ""
     pub entries: Vec<Entry> = []
     pub listings: Vec<FolderListing> = []
+    pub truncated: bool = false
+    pub next: str = ""
 }
 
 pub fn remote_job_paths(id: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { Fail } {
@@ -109,10 +112,10 @@ priv fn load_expanded(session: Session, cwd: str, entries: Vec<Entry>, expanded:
         let parent = parent_remote(path)
         let parent_ready = parent == cwd || kept.contains(parent)
         if !parent_ready || !listed_folder(entries, listings, path) { continue }
-        match (try remote_list(session, path)) {
-            .Ok(children) => {
+        match (try remote_list_page(session, path, "")) {
+            .Ok(page) => {
                 kept.push(path.clone())
-                listings.push(FolderListing { path: path.clone(), entries: children })
+                listings.push(FolderListing { path: path.clone(), entries: page.entries, truncated: page.truncated, next: page.next })
             }
             .Err(_) => ()
         }
@@ -131,27 +134,34 @@ pub fn run_remote_job(job: RemoteJob) -> RemoteResult needs { std.sys.Env, std.s
             .Ok(path) => path,
             .Err(e) => return failed_remote(e.message)
         }
-        let entries = match (try remote_list(session, home)) {
+        let page = match (try remote_list_page(session, home, "")) {
             .Ok(found) => found,
             .Err(e) => return failed_remote(e.message)
         }
-        let listings = load_expanded(session, home, entries.clone(), job.expanded)
-        return RemoteResult { ok: true, home, entries, listings }
+        let listings = load_expanded(session, home, page.entries.clone(), job.expanded)
+        return RemoteResult { ok: true, home, entries: page.entries, listings, truncated: page.truncated, next: page.next }
     }
     if job.op == "browse" {
-        let entries = match (try remote_list(session, job.path)) {
+        let page = match (try remote_list_page(session, job.path, "")) {
             .Ok(found) => found,
             .Err(e) => return failed_remote(e.message)
         }
-        let listings = load_expanded(session, job.path, entries.clone(), job.expanded)
-        return RemoteResult { ok: true, home: job.path.clone(), entries, listings }
+        let listings = load_expanded(session, job.path, page.entries.clone(), job.expanded)
+        return RemoteResult { ok: true, home: job.path.clone(), entries: page.entries, listings, truncated: page.truncated, next: page.next }
     }
     if job.op == "expand" {
-        let entries = match (try remote_list(session, job.path)) {
+        let page = match (try remote_list_page(session, job.path, "")) {
             .Ok(found) => found,
             .Err(e) => return failed_remote(e.message)
         }
-        return RemoteResult { ok: true, entries }
+        return RemoteResult { ok: true, entries: page.entries, truncated: page.truncated, next: page.next }
+    }
+    if job.op == "more" {
+        let page = match (try remote_list_page(session, job.path, job.token)) {
+            .Ok(found) => found,
+            .Err(e) => return failed_remote(e.message)
+        }
+        return RemoteResult { ok: true, entries: page.entries, truncated: page.truncated, next: page.next }
     }
     let ran: Result<(), Fail> = if job.op == "mkdir" {
         try remote_mkdir(session, job.dest)

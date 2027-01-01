@@ -6,6 +6,7 @@ pub struct BrowserRow {
     pub entry: Entry
     pub depth: u64
     pub expanded: bool
+    pub more: bool = false
 }
 
 /// Children loaded for one expanded folder.
@@ -13,6 +14,100 @@ pub struct BrowserRow {
 pub struct FolderListing {
     pub path: str
     pub entries: Vec<Entry>
+    pub truncated: bool = false
+    pub next: str = ""
+}
+
+/// Height of one file-list row, used by the list scrollbar.
+pub const FILE_ROW_H: f32 = 22.0
+
+/// Path stored on the Load more row for `folder`.
+pub fn more_row_path(folder: str) -> str {
+    "more:$folder"
+}
+
+/// True when `path` is a Load more row.
+pub fn more_row(path: str) -> bool {
+    path.starts_with("more:")
+}
+
+/// Folder that a Load more row fetches.
+pub fn more_folder(path: str) -> str {
+    if !more_row(path) || path.len() <= 5 { return "" }
+    let rest: view str = path[5..path.len()]
+    rest.to_owned()
+}
+
+/// Append `more` onto `have`, skipping paths that are already listed.
+pub fn append_entries(have: Vec<Entry>, more: Vec<Entry>) -> Vec<Entry> {
+    let out = have.clone()
+    for entry in more {
+        let seen = false
+        for old in out {
+            if old.path == entry.path { seen = true }
+        }
+        if !seen { out.push(entry.clone()) }
+    }
+    out
+}
+
+pub fn listing_next(listings: Vec<FolderListing>, path: str) -> str {
+    for item in listings {
+        if item.path == path { return item.next.clone() }
+    }
+    ""
+}
+
+pub fn listing_truncated(listings: Vec<FolderListing>, path: str) -> bool {
+    for item in listings {
+        if item.path == path { return item.truncated }
+    }
+    false
+}
+
+pub fn replace_listing(listings: Vec<FolderListing>, next: FolderListing) -> Vec<FolderListing> {
+    let out: Vec<FolderListing> = []
+    let found = false
+    for item in listings {
+        if item.path == next.path {
+            out.push(next.clone())
+            found = true
+        } else {
+            out.push(item.clone())
+        }
+    }
+    if !found { out.push(next.clone()) }
+    out
+}
+
+/// Clamp a file-list scroll offset to the content that can move.
+pub fn clamp_file_scroll(scroll: f32, rows: u64, view_h: f32) -> f32 {
+    let content = rows.to_f64().to_f32() * FILE_ROW_H
+    let most = if content > view_h { content - view_h } else { 0.0 }
+    std.f32.clamp(scroll, 0.0, most)
+}
+
+/// Thumb height and top for a file-list scrollbar.
+pub fn file_thumb(scroll: f32, rows: u64, view_h: f32, track_h: f32) -> (f32, f32) {
+    if track_h <= 0.0 { return (0.0, 0.0) }
+    let content = rows.to_f64().to_f32() * FILE_ROW_H
+    if content <= view_h || view_h <= 0.0 {
+        return (track_h, 0.0)
+    }
+    let thumb_h = std.f32.min(track_h, std.f32.max(24.0, track_h * (view_h / content)))
+    let most = content - view_h
+    let travel = std.f32.max(0.0, track_h - thumb_h)
+    let y = if most <= 0.0 { 0.0 } else { travel * (scroll / most) }
+    (thumb_h, y)
+}
+
+/// Scroll offset that keeps row `index` inside the viewport.
+pub fn scroll_row_into_view(scroll: f32, index: u64, view_h: f32) -> f32 {
+    let top = index.to_f64().to_f32() * FILE_ROW_H
+    let bottom = top + FILE_ROW_H
+    if top < scroll { return top }
+    if bottom > scroll + view_h { return bottom - view_h }
+    scroll
 }
 
 /// Names that start with `.` stay hidden until the user asks to show them.
@@ -80,30 +175,123 @@ pub fn find_listed(entries: Vec<Entry>, listings: Vec<FolderListing>, path: str)
     .None
 }
 
-pub fn sort_entries(move entries: Vec<Entry>) -> Vec<Entry> {
+priv fn text_order(left: str, right: str) -> Ordering {
+    if left < right {
+        .Less
+    } else if left > right {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn name_order(a: Entry, b: Entry) -> Ordering {
+    text_order(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
+}
+
+priv fn month_number(month: str) -> str {
+    let key = std.text.ascii_lower_str(month)
+    if key == "jan" { return "01" }
+    if key == "feb" { return "02" }
+    if key == "mar" { return "03" }
+    if key == "apr" { return "04" }
+    if key == "may" { return "05" }
+    if key == "jun" { return "06" }
+    if key == "jul" { return "07" }
+    if key == "aug" { return "08" }
+    if key == "sep" { return "09" }
+    if key == "oct" { return "10" }
+    if key == "nov" { return "11" }
+    if key == "dec" { return "12" }
+    "00"
+}
+
+priv fn stamp_year(today: str) -> u64 {
+    if today.len() < 4 { return 0 }
+    let year: view str = today[0..4]
+    std.num.parse_u64(year.to_owned()) ?? 0
+}
+
+priv fn stamp_month_day(today: str) -> (u64, u64) {
+    if today.len() < 10 { return (0, 0) }
+    let month: view str = today[5..7]
+    let day: view str = today[8..10]
+    (std.num.parse_u64(month.to_owned()) ?? 0, std.num.parse_u64(day.to_owned()) ?? 0)
+}
+
+/// Comparable Modified value. `today` is `YYYY-MM-DD`. An `ls` time with no year uses the current year, or the previous year when that month and day are still ahead.
+pub fn modified_sort_key(modified: str, today: str) -> str {
+    let text = modified.trim()
+    if text.len() == 0 { return "" }
+    if text.len() >= 10 && text.byte(4) == '-' && text.byte(7) == '-' { return text }
+    let parts = std.text.split_whitespace(text)
+    if parts.len() < 3 { return text }
+    let month = month_number(parts[0])
+    if month == "00" { return text }
+    let day_n = std.num.parse_u64(parts[1]) ?? 0
+    let day = if day_n < 10 { "0$day_n" } else { "$day_n" }
+    let stamp = parts[2].clone()
+    if stamp.contains(":") {
+        let year_n = stamp_year(today)
+        let (today_month, today_day) = stamp_month_day(today)
+        let month_n = std.num.parse_u64(month) ?? 0
+        let year = if month_n > today_month || (month_n == today_month && day_n > today_day) {
+            if year_n == 0 { 0 } else { year_n - 1 }
+        } else {
+            year_n
+        }
+        return "$year-$month-$day $stamp"
+    }
+    "$stamp-$month-$day"
+}
+
+priv fn entry_order(a: Entry, b: Entry, column: str, today: str) -> Ordering {
+    if column == "size" {
+        if a.size < b.size { return .Less }
+        if a.size > b.size { return .Greater }
+        return .Equal
+    }
+    if column == "modified" {
+        return text_order(modified_sort_key(a.modified, today), modified_sort_key(b.modified, today))
+    }
+    if column == "extension" {
+        return text_order(std.text.ascii_lower_str(extension_label(a.name, a.dir)), std.text.ascii_lower_str(extension_label(b.name, b.dir)))
+    }
+    name_order(a, b)
+}
+
+priv fn directed(order: Ordering, desc: bool) -> Ordering {
+    match order {
+        .Less => if desc { .Greater } else { .Less }
+        .Greater => if desc { .Less } else { .Greater }
+        .Equal => .Equal
+    }
+}
+
+/// Folders stay above files. The chosen column orders each group, and a reversed sort also reverses ties.
+pub fn sort_entries(move entries: Vec<Entry>, column: str, desc: bool, today: str) -> Vec<Entry> {
     entries.sort_by { a, b =>
         if a.dir && !b.dir {
             .Less
         } else if !a.dir && b.dir {
             .Greater
         } else {
-            let left = std.text.ascii_lower_str(a.name)
-            let right = std.text.ascii_lower_str(b.name)
-            if left < right {
-                .Less
-            } else if left > right {
-                .Greater
+            let primary = entry_order(a, b, column, today)
+            let ordered = if primary is .Equal {
+                let by_name = name_order(a, b)
+                if by_name is .Equal { text_order(a.path, b.path) } else { by_name }
             } else {
-                .Equal
+                primary
             }
+            directed(ordered, desc)
         }
     }
     entries
 }
 
-pub fn browser_rows(entries: Vec<Entry>, listings: Vec<FolderListing>, expanded: Vec<str>, show_hidden: bool, query: str) -> Vec<BrowserRow> {
+priv fn browser_rows(entries: Vec<Entry>, listings: Vec<FolderListing>, expanded: Vec<str>, show_hidden: bool, query: str, column: str, desc: bool, today: str) -> Vec<BrowserRow> {
     let rows: Vec<BrowserRow> = []
-    append_rows(mut rows, entries, listings, expanded, show_hidden, query.trim(), 0)
+    append_rows(mut rows, entries, listings, expanded, show_hidden, query.trim(), column, desc, today, 0)
     rows
 }
 
@@ -123,15 +311,23 @@ priv fn branch_matches(entry: Entry, listings: Vec<FolderListing>, expanded: Vec
     false
 }
 
-priv fn append_rows(mut rows: Vec<BrowserRow>, entries: Vec<Entry>, listings: Vec<FolderListing>, expanded: Vec<str>, show_hidden: bool, query: str, depth: u64) {
-    let sorted = sort_entries(entries.clone())
+priv fn append_rows(mut rows: Vec<BrowserRow>, entries: Vec<Entry>, listings: Vec<FolderListing>, expanded: Vec<str>, show_hidden: bool, query: str, column: str, desc: bool, today: str, depth: u64) {
+    let sorted = sort_entries(entries.clone(), column, desc, today)
     for entry in sorted {
         if !branch_matches(entry, listings, expanded, show_hidden, query) { continue }
         let open = entry.dir && path_expanded(expanded, entry.path)
         rows.push(BrowserRow { entry: entry.clone(), depth, expanded: open })
         if open {
             let kids = listing_for(listings, entry.path) ?? []
-            append_rows(mut rows, kids, listings, expanded, show_hidden, query, depth + 1)
+            append_rows(mut rows, kids, listings, expanded, show_hidden, query, column, desc, today, depth + 1)
+            if listing_truncated(listings, entry.path) {
+                rows.push(BrowserRow {
+                    entry: Entry { name: "Load more", path: more_row_path(entry.path), dir: false }
+                    depth: depth + 1
+                    expanded: false
+                    more: true
+                })
+            }
         }
     }
 }

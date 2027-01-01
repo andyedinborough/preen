@@ -135,9 +135,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host, std.sys.Stdio } {
 priv enum Win {
     Main
     Menu
+    Transfers
 }
 
-priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, DragSys, MenuSys } {
+priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.CredentialHost, ui.desktop.Host, DragSys, MenuSys, std.sys.Clock } {
     let state = App.fresh()
     let runner = ui.app.Runner.open<Win, Msg>()
     defer runner.close()
@@ -149,6 +150,13 @@ priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.Credenti
             kind: .Standard { initial_size: ui.Size { w: 1080.0, h: 720.0 } }
             theme
         })
+        if s.transfers_open {
+            sh.window_with(Win.Transfers, "Transfers", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 760.0, h: 420.0 } }
+                theme
+            })
+            sh.on_close(.CloseTransfers)
+        }
         if App.menu_window(s) is .Some(place) {
             let (x, y, w, h) = place
             sh.window_with(Win.Menu, "Preen Menu", ui.app.WindowSpec {
@@ -164,10 +172,13 @@ priv fn run_gui() -> u8 needs { std.sys.Host, ui.WindowHost, ui.desktop.Credenti
         match id {
             .Main => App.draw(s, mut v)
             .Menu => App.draw_menu_window(s, mut v)
+            .Transfers => App.draw_transfers_window(s, mut v)
         }
     }, { mut s, move msg, mut cmds => App.update(mut s, move msg, mut cmds) }) {
         if !opened && !runner.is_open(Win.Main) { return 2u8 }
         opened = true
+        // Closing the browser quits Preen even when the Transfers window is still open.
+        if !runner.is_open(Win.Main) { return 0u8 }
     }
     if !opened { return 2u8 }
     0u8

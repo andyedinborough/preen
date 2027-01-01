@@ -30,8 +30,10 @@ Remote folder:
 - One connection history list, sorted by name, with edit and remove for each saved connection
 - Click a connection column header to sort by that column
 - Import Hosts from Cyberduck, in the Preen menu, adds SFTP and S3 bookmarks and leaves passwords in the Cyberduck keychain
-- Transfer queue with stop, resume, and clear completed
+- Transfer queue in its own Transfers window, with stop, resume, and clear completed
 - Folder tree with Filename, Size, Modified, and Extension columns
+- Click a file column header to sort by that column
+- File list scrollbar, and Load more when an S3 folder has another page
 - Dotfiles stay hidden until Hidden Files is turned on
 - Native file and folder icons
 - Right-click menu to open, open with or edit with a listed app or Other..., download, rename, delete, and inspect files

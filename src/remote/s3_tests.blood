@@ -126,7 +126,7 @@ test "parse_list reads folders and objects under a prefix" {
           </Contents>
         </ListBucketResult>
         """
-    let entries = parse_list(xml_text, "media", "photos/")?
+    let entries = parse_list_page(xml_text, "media", "photos/")?.entries
     assert entries.len() == 2
     assert entries[0].name == "2026" && entries[0].dir
     assert entries[0].path == "/media/photos/2026"
@@ -146,8 +146,34 @@ test "parse_list keeps the first character of keys at the bucket root" {
           </Contents>
         </ListBucketResult>
         """
-    let entries = parse_list(xml_text, "logs", "")?
+    let entries = parse_list_page(xml_text, "logs", "")?.entries
     assert entries.len() == 2
     assert entries[0].name == "2026" && entries[0].dir
     assert entries[1].name == "readme.txt" && !entries[1].dir
+}
+
+test "parse_list_page reads truncation and the next continuation token" {
+    let xml_text = """
+        <ListBucketResult>
+          <IsTruncated>true</IsTruncated>
+          <NextContinuationToken>page-2/token+</NextContinuationToken>
+          <Contents>
+            <Key>a.txt</Key>
+            <Size>4</Size>
+          </Contents>
+        </ListBucketResult>
+        """
+    let page = parse_list_page(xml_text, "logs", "")?
+    assert page.entries.len() == 1
+    assert page.entries[0].name == "a.txt"
+    assert page.truncated
+    assert page.next == "page-2/token+"
+    let done = parse_list_page("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", "logs", "")?
+    assert !done.truncated
+    assert done.next == ""
+}
+
+test "browse queries put the continuation token first" {
+    assert s3_browse_query("", "") == "delimiter=%2F&list-type=2"
+    assert s3_browse_query("photos/", "a b") == "continuation-token=a%20b&delimiter=%2F&list-type=2&prefix=photos%2F"
 }

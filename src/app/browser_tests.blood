@@ -28,7 +28,7 @@ test "browser rows hide dotfiles and expand folders in place" {
         browser_sample("readme.txt", false),
         browser_sample("shop.benefitsme.com", true)
     ]
-    let hidden = browser_rows(entries, [], [], false, "")
+    let hidden = browser_rows(entries, [], [], false, "", "name", false, "2027-01-01")
     assert hidden.len() == 3
     assert hidden[0].entry.name == "shop.benefitsme.com"
     assert hidden[1].entry.name == "vendor"
@@ -44,13 +44,13 @@ test "browser rows hide dotfiles and expand folders in place" {
         entries: kids
     }]
     let opened_paths: Vec<str> = ["/var/www/shop.benefitsme.com"]
-    let opened = browser_rows(entries, listings, opened_paths, false, "")
+    let opened = browser_rows(entries, listings, opened_paths, false, "", "name", false, "2027-01-01")
     assert opened.len() == 4
     assert opened[0].expanded
     assert opened[1].entry.name == "pub" && opened[1].depth == 1
     assert opened[2].entry.name == "vendor"
 
-    let shown = browser_rows(entries, [], [], true, "")
+    let shown = browser_rows(entries, [], [], true, "", "name", false, "2027-01-01")
     assert shown.len() == 4
     assert shown[0].entry.name == ".cache"
 }
@@ -63,7 +63,7 @@ test "search keeps a folder when a visible child matches" {
         entries: kids
     }]
     let opened_paths: Vec<str> = ["/var/www/shop.benefitsme.com"]
-    let rows = browser_rows(entries, listings, opened_paths, false, "pub")
+    let rows = browser_rows(entries, listings, opened_paths, false, "pub", "name", false, "2027-01-01")
     assert rows.len() == 2
     assert rows[0].entry.name == "shop.benefitsme.com"
     assert rows[1].entry.name == "pub"
@@ -77,7 +77,7 @@ test "up and down move through list rows and stop at the ends" {
     assert list_neighbor(3, .Some(1), false) is .Some(i) && i == 0
     assert list_neighbor(3, .Some(2), true) is .Some(i) && i == 2
     assert list_neighbor(3, .Some(0), false) is .Some(i) && i == 0
-    let rows = browser_rows([browser_sample("readme.txt", false), browser_sample("vendor", true)], [], [], false, "")
+    let rows = browser_rows([browser_sample("readme.txt", false), browser_sample("vendor", true)], [], [], false, "", "name", false, "2027-01-01")
     assert row_index(rows, "/var/www/vendor") is .Some(i) && i == 0
     assert row_index(rows, "/var/www/readme.txt") is .Some(i) && i == 1
     assert row_index(rows, "") is .None
@@ -88,10 +88,10 @@ test "right arrow can move from an expanded folder onto its first child" {
     let kids: Vec<Entry> = [sample_at("pub", "/var/www/shop.benefitsme.com/pub", true)]
     let listings: Vec<FolderListing> = [FolderListing { path: "/var/www/shop.benefitsme.com", entries: kids }]
     let expanded: Vec<str> = ["/var/www/shop.benefitsme.com"]
-    let rows = browser_rows(entries, listings, expanded, false, "")
+    let rows = browser_rows(entries, listings, expanded, false, "", "name", false, "2027-01-01")
     let child = child_row_path(rows, "/var/www/shop.benefitsme.com")
     assert child is .Some(path) && path == "/var/www/shop.benefitsme.com/pub"
-    assert child_row_path(browser_rows([browser_sample("readme.txt", false)], [], [], false, ""), "/var/www/readme.txt") is .None
+    assert child_row_path(browser_rows([browser_sample("readme.txt", false)], [], [], false, "", "name", false, "2027-01-01"), "/var/www/readme.txt") is .None
 }
 
 test "collapsing a folder drops its nested expansion" {
@@ -133,7 +133,7 @@ test "cmd click toggles a path and shift click selects the visible range" {
         browser_sample("docs", true),
         browser_sample("notes.txt", false),
         browser_sample("readme.txt", false)
-    ], [], [], false, "")
+    ], [], [], false, "", "name", false, "2027-01-01")
     let one = pick_only("/var/www/docs")
     assert path_picked(one, "/var/www/docs")
     assert !path_picked(one, "/var/www/notes.txt")
@@ -159,7 +159,7 @@ test "shift arrows extend the selection from the moving end" {
         browser_sample("docs", true),
         browser_sample("notes.txt", false),
         browser_sample("readme.txt", false)
-    ], [], [], false, "")
+    ], [], [], false, "", "name", false, "2027-01-01")
     assert range_lead(rows, "/var/www/docs", true) == "/var/www/notes.txt"
     assert range_lead(rows, "/var/www/notes.txt", true) == "/var/www/readme.txt"
     assert range_lead(rows, "/var/www/readme.txt", true) == "/var/www/readme.txt"
@@ -183,7 +183,7 @@ test "typing a prefix selects the matching file and a repeated letter cycles" {
         browser_sample("notes.txt", false),
         browser_sample("readme.txt", false),
         browser_sample("Readme.md", false)
-    ], [], [], false, "")
+    ], [], [], false, "", "name", false, "2027-01-01")
     assert type_ahead_match(rows, "", "n") is .Some("/var/www/notes.txt")
     assert type_ahead_match(rows, "", "N") is .Some("/var/www/notes.txt")
     assert type_ahead_match(rows, "/var/www/notes.txt", "no") is .Some("/var/www/notes.txt")
@@ -193,6 +193,77 @@ test "typing a prefix selects the matching file and a repeated letter cycles" {
     assert type_ahead_match(rows, "", "z") is .None
     assert repeated_prefix("r") == false
     assert repeated_prefix("rr")
+}
+
+test "file columns sort within folders and files, and a second click reverses that" {
+    let entries: Vec<Entry> = [
+        Entry { name: "docs", path: "/docs", dir: true, size: 0, modified: "Jan  2  2024" },
+        Entry { name: "small.txt", path: "/small.txt", dir: false, size: 10, modified: "2026-08-07 21:54" },
+        Entry { name: "photo.png", path: "/photo.png", dir: false, size: 5000, modified: "Dec 30 12:05" },
+        Entry { name: "notes.md", path: "/notes.md", dir: false, size: 40, modified: "Mar  1  2025" }
+    ]
+    let by_size = browser_rows(entries, [], [], false, "", "size", false, "2027-01-01")
+    assert by_size[0].entry.name == "docs"
+    assert by_size[1].entry.name == "small.txt"
+    assert by_size[2].entry.name == "notes.md"
+    assert by_size[3].entry.name == "photo.png"
+    let by_size_desc = browser_rows(entries, [], [], false, "", "size", true, "2027-01-01")
+    assert by_size_desc[0].entry.name == "docs"
+    assert by_size_desc[1].entry.name == "photo.png"
+    assert by_size_desc[2].entry.name == "notes.md"
+    assert by_size_desc[3].entry.name == "small.txt"
+    let by_ext = browser_rows(entries, [], [], false, "", "extension", false, "2027-01-01")
+    assert by_ext[1].entry.name == "notes.md"
+    assert by_ext[2].entry.name == "photo.png"
+    assert by_ext[3].entry.name == "small.txt"
+    let by_modified = browser_rows(entries, [], [], false, "", "modified", false, "2027-01-01")
+    assert by_modified[1].entry.name == "notes.md"
+    assert by_modified[2].entry.name == "small.txt"
+    assert by_modified[3].entry.name == "photo.png"
+    let by_name_desc = browser_rows(entries, [], [], false, "", "name", true, "2027-01-01")
+    assert by_name_desc[0].entry.name == "docs"
+    assert by_name_desc[1].entry.name == "small.txt"
+    assert by_name_desc[2].entry.name == "photo.png"
+    assert by_name_desc[3].entry.name == "notes.md"
+    assert modified_sort_key("2026-08-07 21:54", "2027-01-01") == "2026-08-07 21:54"
+    assert modified_sort_key("Dec 30 12:05", "2027-01-01") == "2026-12-30 12:05"
+    assert modified_sort_key("Jan  1 11:20", "2027-01-01") == "2027-01-01 11:20"
+    assert modified_sort_key("Mar  1  2025", "2027-01-01") == "2025-03-01"
+}
+
+test "a truncated folder listing adds a Load more row" {
+    let entries: Vec<Entry> = [browser_sample("shop.benefitsme.com", true)]
+    let kids: Vec<Entry> = [sample_at("pub", "/var/www/shop.benefitsme.com/pub", true)]
+    let listings: Vec<FolderListing> = [FolderListing {
+        path: "/var/www/shop.benefitsme.com"
+        entries: kids
+        truncated: true
+        next: "next-page"
+    }]
+    let expanded: Vec<str> = ["/var/www/shop.benefitsme.com"]
+    let rows = browser_rows(entries, listings, expanded, false, "", "name", false, "2027-01-01")
+    assert rows.len() == 3
+    assert rows[2].more
+    assert rows[2].entry.name == "Load more"
+    assert more_folder(rows[2].entry.path) == "/var/www/shop.benefitsme.com"
+    assert listing_next(listings, "/var/www/shop.benefitsme.com") == "next-page"
+}
+
+test "file list scroll stays in range and the thumb tracks it" {
+    assert clamp_file_scroll(-10.0, 40, 220.0) == 0.0
+    assert clamp_file_scroll(900.0, 40, 220.0) == 40.0 * FILE_ROW_H - 220.0
+    let (thumb_h, top) = file_thumb(0.0, 40, 220.0, 220.0)
+    assert thumb_h >= 24.0 && thumb_h < 220.0
+    assert top == 0.0
+    let (_, bottom) = file_thumb(40.0 * FILE_ROW_H - 220.0, 40, 220.0, 220.0)
+    assert bottom > 0.0
+    assert scroll_row_into_view(0.0, 20, 220.0) > 0.0
+    let merged = append_entries(
+        [Entry { name: "a", path: "/a", dir: false }],
+        [Entry { name: "a", path: "/a", dir: false }, Entry { name: "b", path: "/b", dir: false }]
+    )
+    assert merged.len() == 2
+    assert merged[1].name == "b"
 }
 
 test "delete removes nested items first and names a multi-item confirmation" {
